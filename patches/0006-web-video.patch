@@ -1,0 +1,1034 @@
+diff --git a/crates/core/src/docxml.rs b/crates/core/src/docxml.rs
+index 01ba89b63f07de8b01a2d391f7bddb154205fa80..cb16fb002a820fd0547c57cc9a50453ef6c12810 100644
+--- a/crates/core/src/docxml.rs
++++ b/crates/core/src/docxml.rs
+@@ -309,7 +309,7 @@ pub(crate) fn is_block_tag(name: &str) -> bool {
+         "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "h7" | "h8" | "h9" | "ul" | "ol" | "li"
+             | "checkbox" | "blockquote" | "hr" | "pre" | "img" | "table" | "grid" | "column"
+             | "callout" | "whiteboard" | "source" | "figure" | "sheet" | "task" | "chat_card"
+-            | "bookmark" | "html" | "html5-block" | "okr" | "sub-page-list" | "countdown" | "datatable"
++            | "bookmark" | "html" | "html5-block" | "okr" | "sub-page-list" | "countdown" | "datatable" | "iframe"
+     )
+ }
+ 
+diff --git a/crates/core/src/editor/fuzz_tests.rs b/crates/core/src/editor/fuzz_tests.rs
+index 851c3a9387da7b0d2ffc45b5d62359df2a2dd096..29baaff1fb3e30845556d9fffd7cfc9090885840 100644
+--- a/crates/core/src/editor/fuzz_tests.rs
++++ b/crates/core/src/editor/fuzz_tests.rs
+@@ -484,7 +484,17 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
+ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
+     let us = c.units();
+     let any = |rng: &mut Rng| rng.pick(&us).id;
+-    match rng.below(42) {
++    match rng.below(43) {
++        // 网页视频: a link made one, and back
++        42 => {
++            let vs = visible(c, |b| crate::web_video::address(&b.kind).is_some());
++            if let Some(&id) = vs.get(rng.below(vs.len().max(1))).filter(|_| rng.chance(50)) {
++                c.video_to_link(id);
++                return format!("video_to_link({id:?})")
++            }
++            let id = any(rng);
++            format!("link_to_video({id:?}) = {:?}", c.link_to_video(id, "https://youtu.be/aqz-KE-bpKQ"))
++        }
+         // the rest of a page opened from its first part (`append_loaded`): the seed has it too
+         41 => {
+             let blocks: Vec<Block> = (0..1 + rng.below(3)).map(|_| Block::text(rng.pick(TEXTS))).collect();
+diff --git a/crates/core/src/editor/mod.rs b/crates/core/src/editor/mod.rs
+index 450193196883a46628919e65ea3802a15e4fbb61..19f53d3d340ccfc73103d3f4784874786a29dddb 100644
+--- a/crates/core/src/editor/mod.rs
++++ b/crates/core/src/editor/mod.rs
+@@ -9,3 +9,4 @@ pub(crate) mod fuzz_tests;
+ pub mod json;
+ pub mod table_ops;
+ pub mod vim;
++mod web_video;
+diff --git a/crates/core/src/editor/web_video.rs b/crates/core/src/editor/web_video.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..26be54e46d025d0abc92faed9b2762f36aea6a62
+--- /dev/null
++++ b/crates/core/src/editor/web_video.rs
+@@ -0,0 +1,72 @@
++//! A link made a 网页视频 (`crate::web_video`) and back.
++use super::core::{Core, EditKind, Pos, Selection, TITLE};
++use crate::model::*;
++use crate::web_video;
++
++impl Core {
++    /// The video at `url`, in place of paragraph `id` when that holds nothing or only the link, else after the
++    /// block; the caret goes to the line under it.
++    pub fn link_to_video(&mut self, id: BlockId, url: &str) -> Option<BlockId> {
++        if id == TITLE || web_video::player(url).is_none() { return None }
++        let b = self.block(id)?;
++        let alone = matches!(b.kind, BlockKind::Text) && b.children.is_empty() && b.text.spans().all(|(_, m)| m.inline.is_none() && m.link.as_deref() == Some(url));
++        self.checkpoint(EditKind::Other);
++        self.break_coalescing();
++        let v = web_video::block(url);
++        let vid = if alone {
++            let b = self.block_mut(id)?;
++            (b.kind, b.text) = (v.kind, v.text);
++            id
++        } else {
++            let vid = v.id;
++            self.insert_after(id, v);
++            vid
++        };
++        let p = self.ensure_paragraph_after(vid);
++        (self.block_sel, self.cell_sel) = (None, None);
++        self.sel = Selection::caret(Pos::new(p, 0));
++        Some(vid)
++    }
++
++    /// 链接视图: the video's address as a link, the caret after it.
++    pub fn video_to_link(&mut self, id: BlockId) {
++        let Some(url) = self.kind_of(id).and_then(web_video::address) else { return };
++        self.checkpoint(EditKind::Other);
++        self.break_coalescing();
++        let mut t = RichText::default();
++        t.push(&url, Marks { link: Some(url.clone()), ..Default::default() });
++        if let Some(b) = self.block_mut(id) { (b.kind, b.text) = (BlockKind::Text, t); }
++        (self.block_sel, self.cell_sel) = (None, None);
++        self.sel = Selection::caret(Pos::new(id, url.len()));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const URL: &str = "https://youtu.be/aqz-KE-bpKQ";
++
++    fn core(xml: &str) -> Core { Core::new(crate::docxml::parse(&format!("<title>T</title>{xml}")).unwrap()) }
++
++    #[test]
++    fn a_link_alone_gives_its_line_and_one_in_words_keeps_them() {
++        let mut c = core(&format!("<p><a href=\"{URL}\">{URL}</a></p>"));
++        let (id, was) = (c.doc.blocks[0].id, c.doc.clone());
++        assert_eq!(c.link_to_video(id, URL), Some(id));
++        assert_eq!(web_video::address(&c.doc.blocks[0].kind).as_deref(), Some(URL));
++        assert_eq!((c.doc.blocks.len(), c.sel.head.block), (2, c.doc.blocks[1].id));
++        c.video_to_link(id);
++        assert_eq!(c.doc.blocks[0].text, was.blocks[0].text);
++        c.undo();
++        c.undo();
++        assert_eq!(c.doc, was);
++
++        let mut c = core(&format!("<p>看<a href=\"{URL}\">这个</a></p><p>下一段</p>"));
++        let id = c.doc.blocks[0].id;
++        c.link_to_video(id, URL).unwrap();
++        assert_eq!(c.doc.blocks.len(), 3);
++        assert_eq!(c.text_of(id).unwrap().text, "看这个");
++        assert_eq!(c.link_to_video(id, "https://example.com"), None);
++        assert_eq!(c.link_to_video(TITLE, URL), None);
++    }
++}
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 175f6de75ed028cf9728561e25947da61257c273..7732b0e00e9c2336a4cf7a57c67e4edc7d3f7f9e 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -92,6 +92,7 @@ pub mod library_paths;
+ pub mod vfs;
+ pub mod api;
+ pub mod writers;
++pub mod web_video;
+ pub mod whiteboard;
+ pub mod top_folders;
+ #[cfg(not(target_family = "wasm"))]
+diff --git a/crates/core/src/web_video.rs b/crates/core/src/web_video.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef35aab942c0ad964e213a482a4fab53ecc54c52
+--- /dev/null
++++ b/crates/core/src/web_video.rs
+@@ -0,0 +1,142 @@
++//! 网页视频: a video on another site shown in the page. The document keeps the video's own address in the
++//! `<iframe url="…"/>` it already carried through unread, so a build without this still keeps the block; an
++//! export writes it as a link. Only the sites here are ever loaded.
++
++use crate::board::embeddable::{Url, maybe_parse_embed_src, parse_youtube_like_timestamp};
++use crate::model::{Block, BlockKind, RichText};
++
++/// The player page of the video at `url`; None for any other page.
++pub fn player(url: &str) -> Option<String> {
++    let u = Url::parse(url).filter(|u| matches!(u.scheme.as_str(), "http" | "https"))?;
++    let host = u.hostname.strip_prefix("www.").or_else(|| u.hostname.strip_prefix("m.")).unwrap_or(&u.hostname);
++    let path: Vec<&str> = u.pathname.split('/').filter(|s| !s.is_empty()).collect();
++    let ok = |id: &str| (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))).then(|| id.to_string());
++    let digits = |s: &String| s.bytes().all(|b| b.is_ascii_digit());
++    let at = parse_youtube_like_timestamp(url);
++    Some(match (host, path.as_slice()) {
++        ("youtube.com" | "music.youtube.com" | "youtube-nocookie.com" | "youtu.be", p) => {
++            let id = match p {
++                ["watch"] => ok(&u.param("v")?)?,
++                ["shorts" | "live" | "embed", id, ..] => ok(id).filter(|id| id != "videoseries")?,
++                [id] if host == "youtu.be" => ok(id)?,
++                _ => return None,
++            };
++            format!("https://www.youtube-nocookie.com/embed/{id}?rel=0{}", if at > 0 { format!("&start={at}") } else { String::new() })
++        }
++        ("bilibili.com", ["video", id, ..]) => bilibili(id, &u, at)?,
++        ("player.bilibili.com", ["player.html"]) => bilibili(&u.param("bvid").filter(|b| !b.is_empty()).or_else(|| u.param("aid").map(|a| format!("av{a}")))?, &u, at)?,
++        ("v.qq.com", ["x", "page", id] | ["x", "cover", _, id]) => format!("https://v.qq.com/txp/iframe/player.html?vid={}", ok(id.strip_suffix(".html")?)?),
++        ("v.qq.com", ["txp", "iframe", "player.html"]) => format!("https://v.qq.com/txp/iframe/player.html?vid={}", ok(&u.param("vid")?)?),
++        // an unlisted video's address carries its key: /<id>/<key>
++        ("vimeo.com", [id, rest @ ..]) | ("player.vimeo.com", ["video", id, rest @ ..]) => {
++            let key = rest.first().map(|k| k.to_string()).or_else(|| u.param("h")).and_then(|k| ok(&k));
++            format!("https://player.vimeo.com/video/{}?dnt=1{}", ok(id).filter(digits)?, key.map_or(String::new(), |k| format!("&h={k}")))
++        }
++        _ => return None,
++    })
++}
++
++fn bilibili(id: &str, u: &Url, at: u64) -> Option<String> {
++    let id = match id.get(..2)? {
++        "BV" | "bv" if id.len() == 12 && id.bytes().all(|b| b.is_ascii_alphanumeric()) => format!("bvid={id}"),
++        "av" | "AV" if id.len() > 2 && id[2..].bytes().all(|b| b.is_ascii_digit()) => format!("aid={}", &id[2..]),
++        _ => return None,
++    };
++    let part = u.param("p").or_else(|| u.param("page")).and_then(|p| p.parse::<u32>().ok()).unwrap_or(1).max(1);
++    Some(format!("https://player.bilibili.com/player.html?isOutside=true&{id}&p={part}&autoplay=0{}", if at > 0 { format!("&t={at}") } else { String::new() }))
++}
++
++/// The address in what was pasted, when a video's is all there is: the address itself, or the `<iframe>` a site's
++/// 嵌入代码 copies.
++pub fn pasted(text: &str) -> Option<String> {
++    let s = text.trim();
++    let s = if s.starts_with("<iframe") { maybe_parse_embed_src(s).replace("&amp;", "&") } else { s.to_string() };
++    let s = if s.starts_with("//") { format!("https:{s}") } else { s };
++    (!s.contains(char::is_whitespace) && player(&s).is_some()).then_some(s)
++}
++
++/// Where a page the player leads to opens.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Goes { Here, Browser, Nowhere }
++
++/// `to`, asked for by the page of `player`: the player itself stays; the video's own site opens in the browser;
++/// anything else (an advertisement's) doesn't open.
++pub fn goes(player: &str, to: &str, new_window: bool) -> Goes {
++    let (Some(p), Some(t)) = (Url::parse(player), Url::parse(to)) else { return Goes::Nowhere };
++    if !matches!(t.scheme.as_str(), "http" | "https") { return Goes::Nowhere }
++    if !new_window && (&p.hostname, &p.pathname) == (&t.hostname, &t.pathname) { return Goes::Here }
++    let sites: &[&str] = match p.hostname.as_str() {
++        "www.youtube-nocookie.com" => &["youtube.com", "youtu.be"],
++        "player.bilibili.com" => &["bilibili.com", "b23.tv"],
++        "v.qq.com" => &["v.qq.com"],
++        "player.vimeo.com" => &["vimeo.com"],
++        _ => &[],
++    };
++    if sites.iter().any(|s| t.hostname == *s || t.hostname.strip_suffix(s).is_some_and(|r| r.ends_with('.'))) { Goes::Browser } else { Goes::Nowhere }
++}
++
++pub fn block(url: &str) -> Block {
++    Block::new(BlockKind::Raw { tag: "iframe".into(), xml: format!("<iframe url=\"{}\"/>", crate::docxml::esc_attr(url)) }, RichText::default())
++}
++
++/// The address of the video `kind` shows; None for every other block, an `<iframe>` of another site included.
++pub fn address(kind: &BlockKind) -> Option<String> {
++    let BlockKind::Raw { tag, xml } = kind else { return None };
++    if tag != "iframe" { return None }
++    crate::docxml::raw_summary(xml).1.filter(|u| player(u).is_some())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn players_of_the_sites_and_of_nothing_else() {
++        let yt = |s: &str| Some(format!("https://www.youtube-nocookie.com/embed/{s}"));
++        assert_eq!(player("https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=x&t=1m5s"), yt("aqz-KE-bpKQ?rel=0&start=65"));
++        for u in ["https://youtu.be/aqz-KE-bpKQ?si=abc", "https://m.youtube.com/watch?v=aqz-KE-bpKQ", "https://www.youtube.com/shorts/aqz-KE-bpKQ", "https://www.youtube.com/live/aqz-KE-bpKQ", "http://youtube.com/embed/aqz-KE-bpKQ"] {
++            assert_eq!(player(u), yt("aqz-KE-bpKQ?rel=0"), "{u}");
++        }
++        let b = |s: &str| Some(format!("https://player.bilibili.com/player.html?isOutside=true&{s}"));
++        assert_eq!(player("https://www.bilibili.com/video/BV1s52gziE71/?spm_id_from=333.1007&vd_source=0f"), b("bvid=BV1s52gziE71&p=1&autoplay=0"));
++        assert_eq!(player("https://m.bilibili.com/video/av170001?p=3&t=42"), b("aid=170001&p=3&autoplay=0&t=42"));
++        assert_eq!(player("https://player.bilibili.com/player.html?isOutside=true&aid=1&bvid=BV1s52gziE71&cid=2&p=2"), b("bvid=BV1s52gziE71&p=2&autoplay=0"));
++        assert_eq!(player("https://v.qq.com/x/cover/mzc002000tqsinr/s41033wzafk.html"), Some("https://v.qq.com/txp/iframe/player.html?vid=s41033wzafk".into()));
++        assert_eq!(player("https://vimeo.com/76979871"), Some("https://player.vimeo.com/video/76979871?dnt=1".into()));
++        assert_eq!(player("https://vimeo.com/76979871/0a1b2c"), Some("https://player.vimeo.com/video/76979871?dnt=1&h=0a1b2c".into()));
++        for u in ["https://www.youtube.com/@blender", "https://www.youtube.com/watch", "https://youtu.be/a\"b", "https://www.bilibili.com/", "https://www.bilibili.com/video/BV1", "https://space.bilibili.com/1", "https://v.qq.com/x/cover/mzc002001plkc0p.html",
++            "https://vimeo.com/about", "https://example.com/watch?v=aqz-KE-bpKQ", "https://youtube.com.evil.example/watch?v=aqz-KE-bpKQ", "javascript:alert(1)", "file:///a.mp4", ""] {
++            assert_eq!(player(u), None, "{u}");
++        }
++    }
++
++    #[test]
++    fn a_pasted_address_or_embed_code_alone() {
++        assert_eq!(pasted(" https://youtu.be/aqz-KE-bpKQ\n").as_deref(), Some("https://youtu.be/aqz-KE-bpKQ"));
++        let code = r#"<iframe src="//player.bilibili.com/player.html?isOutside=true&aid=1&bvid=BV1s52gziE71&cid=2&p=1" scrolling="no" border="0" frameborder="no" framespacing="0" allowfullscreen="true"></iframe>"#;
++        assert_eq!(pasted(code).as_deref(), Some("https://player.bilibili.com/player.html?isOutside=true&aid=1&bvid=BV1s52gziE71&cid=2&p=1"));
++        for s in ["看 https://youtu.be/aqz-KE-bpKQ", "https://youtu.be/aqz-KE-bpKQ\nhttps://youtu.be/aqz-KE-bpKQ", "https://example.com", r#"<iframe src="https://example.com"></iframe>"#] { assert_eq!(pasted(s), None, "{s}"); }
++    }
++
++    #[test]
++    fn a_player_leads_only_to_its_own_site() {
++        let p = player("https://www.bilibili.com/video/BV1s52gziE71").unwrap();
++        assert_eq!(goes(&p, &p, false), Goes::Here);
++        assert_eq!(goes(&p, "https://www.bilibili.com/video/BV1s52gziE71", false), Goes::Browser);
++        assert_eq!(goes(&p, &p, true), Goes::Browser);
++        for u in ["https://ads.example/", "https://notbilibili.com/", "bilibili://video/1", "about:blank"] { assert_eq!(goes(&p, u, true), Goes::Nowhere, "{u}"); }
++        assert_eq!(goes(&player("https://youtu.be/aqz-KE-bpKQ").unwrap(), "https://www.youtube.com/watch?v=aqz-KE-bpKQ", true), Goes::Browser);
++    }
++
++    #[test]
++    fn kept_as_an_iframe_of_its_address() {
++        let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=5";
++        let doc = crate::model::Document { blocks: vec![block(url)], ..Default::default() };
++        let xml = crate::docxml::serialize(&doc);
++        assert!(xml.contains("<iframe url=\"https://www.youtube.com/watch?v=aqz-KE-bpKQ&amp;t=5\"/>"), "{xml}");
++        let back = crate::docxml::parse(&xml).unwrap();
++        assert_eq!(address(&back.blocks[0].kind).as_deref(), Some(url));
++        assert_eq!(crate::docxml::serialize(&back), xml);
++        assert_eq!(address(&BlockKind::Raw { tag: "iframe".into(), xml: "<iframe url=\"https://e.x\"/>".into() }), None);
++    }
++}
+diff --git a/src/editor/html_preview.rs b/src/editor/html_preview.rs
+index 490eda70f7aa6616c2f0adf3b29d723a4c771a50..1d9a74845a16d8e984932fcadd0f033468e1cf24 100644
+--- a/src/editor/html_preview.rs
++++ b/src/editor/html_preview.rs
+@@ -315,7 +315,7 @@ impl Editor {
+     }
+ 
+     // Allow crossing from the native view to the floating toolbar and footer.
+-    fn hover_html(&mut self, id: BlockId, inside: bool, cx: &mut Context<Self>) {
++    pub(super) fn hover_html(&mut self, id: BlockId, inside: bool, cx: &mut Context<Self>) {
+         if inside {
+             self.html_leave = None;
+             if self.html_hover != Some(id) { self.html_hover = Some(id); cx.notify(); }
+diff --git a/src/editor/link.rs b/src/editor/link.rs
+index 9ebed589de1f261a64d7f88bafd5fbf7a5f99ef1..f83179e9247cbaa1fcb8b997652a2f813b78715e 100644
+--- a/src/editor/link.rs
++++ b/src/editor/link.rs
+@@ -155,6 +155,7 @@ impl Editor {
+         let text = t.text[range.clone()].to_string();
+         let link = link_at(t, range.start).filter(|(r, _)| r.end >= range.end).map(|(_, l)| l).unwrap_or_default();
+         self.hide_link_card(cx);
++        self.videos.asking = false;
+         self.link_ui.orig = (text.clone(), link.clone());
+         // 13pt inputs (the fields are made with the 14pt default).
+         for f in [&self.link_text_field, &self.link_field] {
+@@ -238,6 +239,7 @@ impl Editor {
+ 
+     pub(super) fn submit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+         let Some(Menu::Link { block, range, only_link }) = self.menu.clone() else { return };
++        if self.videos.asking { return self.submit_video(block, window, cx) }
+         let link = self.link_field.read(cx).text.trim().to_string();
+         let file = self.keeps_file_link(&link);
+         let anchor = is_anchor_input(&link);
+@@ -365,7 +367,7 @@ impl Editor {
+                 .children(items)
+         });
+         // 本地文件…: a file or folder on this computer, picked (#581).
+-        let pick = crate::external_link::opens_paths().then(|| div().px(px(16.)).pb(px(12.)).mt(px(-6.)).flex()
++        let pick = (crate::external_link::opens_paths() && !self.videos.asking).then(|| div().px(px(16.)).pb(px(12.)).mt(px(-6.)).flex()
+             .child(Button::ghost("link-pick").sized(ButtonSize::Sm).icon("folder").label(crate::l10n::tr("本地文件…", "Local File…"))
+                 .tip_above(crate::l10n::tr("选择文件或文件夹", "Choose a file or folder"), None)
+                 .on_click(cx.listener(|e, _, window, cx| e.pick_local_link(window, cx)))));
+@@ -590,6 +592,7 @@ impl Editor {
+         let more = self.link_ui.more;
+         let submenu = more.then(|| {
+             let u = url.clone();
++            let video = (!self.read_only && !self.markdown && self.card.is_none()).then(|| fdl_core::web_video::pasted(&url)).flatten().map(|u| (lr.0, u));
+             // A file or folder on this computer: where it is, too.
+             let here = crate::external_link::local_path(&url).filter(|_| crate::local_files::can_reveal() && !cfg!(target_os = "ios"));
+             Popover::new("link-card-more")
+@@ -605,6 +608,7 @@ impl Editor {
+                     e.link_ui.more = false;
+                     e.toast_kind(ToastKind::Success, crate::l10n::text("链接已复制到剪贴板"), cx);
+                 })))
++                .when_some(video, |m, (b, u)| m.child(menu_item("lc-video", "eye-open", crate::l10n::tr("转为视频", "Show as video")).on_click(cx.listener(move |e, _, window, cx| e.show_video(b, &u, window, cx)))))
+                 .when_some(here, |m, p| m.child(menu_item("lc-reveal", "folder", crate::local_files::show_in_files()).on_click(cx.listener(move |e, _, _, cx| {
+                     e.link_ui.more = false;
+                     if !p.exists() { e.toast_kind(ToastKind::Error, crate::l10n::tr("文件已移走或删除", "The file was moved or deleted"), cx) }
+diff --git a/src/editor/menus.rs b/src/editor/menus.rs
+index 3a6318adfed829758c10b9f921831ac9c64e526b..08884a29cdaac77feeeb17e7edc47bc397ccd70d 100644
+--- a/src/editor/menus.rs
++++ b/src/editor/menus.rs
+@@ -22,6 +22,8 @@ pub enum SlashKind {
+     Callout,
+     Formula,
+     Html,
++    /// 网页视频 (web_video.rs): the link panel for its address.
++    WebVideo,
+     Countdown,
+     Button,
+     File,
+@@ -155,6 +157,7 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
+         group: 1,
+         keywords: &["视频", "文件", "附件", "shipinhuowenjian", "sphwj", "shipin", "wenjian", "fujian", "file", "video", "attachment"],
+     },
++    SlashItem { kind: SlashKind::WebVideo, label: "网页视频", icon: "circle-play", color: WATHET, group: 1, keywords: &["网页视频", "嵌入视频", "wangyeshipin", "wysp", "shipin", "sp", "youtube", "bilibili", "哔哩哔哩", "b站", "vimeo", "腾讯视频", "video", "embed"] },
+     SlashItem { kind: SlashKind::Embed, label: "嵌入文档", icon: "view-preview", color: WATHET, group: 1, keywords: &["嵌入", "同步块", "qianru", "qr", "qianruwendang", "qrwd", "embed", "transclude", "synced", "page"] },
+     SlashItem { kind: SlashKind::Table, label: "表格", icon: "table", color: TEAL, group: 1, keywords: &["table", "biaoge", "bg"] },
+     SlashItem {
+@@ -195,7 +198,7 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
+ /// What a Markdown file can hold: blocks Markdown writes back as they are
+ /// (an inline equation is `$…$` there, in a paragraph and a table cell alike).
+ pub fn markdown_ok(kind: SlashKind) -> bool {
+-    !matches!(kind, SlashKind::Html | SlashKind::File | SlashKind::Grid | SlashKind::Callout | SlashKind::Button | SlashKind::Reminder | SlashKind::Countdown | SlashKind::Board | SlashKind::DataTable | SlashKind::Embed)
++    !matches!(kind, SlashKind::Html | SlashKind::WebVideo | SlashKind::File | SlashKind::Grid | SlashKind::Callout | SlashKind::Button | SlashKind::Reminder | SlashKind::Countdown | SlashKind::Board | SlashKind::DataTable | SlashKind::Embed)
+ }
+ 
+ /// Whether a basic-group item shows in the icon grid. 文本 shows only where
+@@ -238,7 +241,7 @@ pub struct TileGroup {
+ pub const TILES: &[TileGroup] = &[
+     TileGroup { title: "文本", kinds: &[SlashKind::Text, SlashKind::Heading(1), SlashKind::Heading(2), SlashKind::Heading(3), SlashKind::Heading(4), SlashKind::Heading(5)] },
+     TileGroup { title: "列表与块", kinds: &[SlashKind::Bullet, SlashKind::Ordered, SlashKind::Todo, SlashKind::Quote, SlashKind::Callout, SlashKind::Code, SlashKind::Divider] },
+-    TileGroup { title: "媒体", kinds: &[SlashKind::Image, SlashKind::File, SlashKind::Embed, SlashKind::Link, SlashKind::Formula] },
++    TileGroup { title: "媒体", kinds: &[SlashKind::Image, SlashKind::File, SlashKind::WebVideo, SlashKind::Embed, SlashKind::Link, SlashKind::Formula] },
+     TileGroup { title: "表格与画板", kinds: &[SlashKind::Table, SlashKind::Grid, SlashKind::DataTable, SlashKind::Board] },
+     TileGroup { title: "小应用", kinds: &[SlashKind::Button, SlashKind::Reminder, SlashKind::Countdown, SlashKind::Html] },
+ ];
+@@ -311,6 +314,7 @@ const PINYIN: &[(char, &str)] = &[
+     ('栏', "lan"), ('格', "ge"), ('片', "pian"), ('用', "yong"), ('画', "hua"), ('码', "ma"), ('级', "ji"),
+     ('线', "xian"), ('表', "biao"), ('视', "shi"), ('计', "ji"), ('醒', "xing"), ('钮', "niu"), ('链', "lian"),
+     ('隔', "ge"), ('频', "pin"), ('题', "ti"), ('高', "gao"), ('嵌', "qian"), ('入', "ru"), ('档', "dang"),
++    ('网', "wang"), ('页', "ye"),
+ ];
+ 
+ /// A label in 拼音, lowercase (`表格` → `biaoge`); None when a character isn't in `PINYIN`.
+@@ -489,7 +493,7 @@ mod tests {
+         assert_eq!(tile_columns(&groups, 5).len(), 5);
+         assert_eq!(tallest(5), 8);
+         assert_eq!(tallest(4), 10); // 表格与画板 and 小应用 each take five rows
+-        assert_eq!(tallest(3), 14);
++        assert_eq!(tallest(3), 15);
+         assert_eq!(tile_columns(&groups, 3).iter().map(|r| r.len()).sum::<usize>(), TILES.len());
+         // every kind in the tiles is a menu item
+         for g in TILES { for k in g.kinds { assert_eq!(SLASH_ITEMS[item_of(*k)].kind, *k) } }
+@@ -503,7 +507,7 @@ mod tests {
+             assert!(pinyin(it.label).is_some(), "{} has a character PINYIN lacks", it.label);
+         }
+         assert_eq!(pinyin("表格").as_deref(), Some("biaoge"));
+-        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库")] {
++        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库"), ("wangy", "网页视频")] {
+             let r = filter_slash(q);
+             assert!(r.iter().any(|i| SLASH_ITEMS[*i].label == want), "{q} should find {want}");
+         }
+@@ -517,7 +521,7 @@ mod tests {
+         let r = filter_slash("cy");
+         assert!(r.iter().all(|i| SLASH_ITEMS[*i].group == 1));
+         // 子页面列表 left the menu with folders (pages no longer hold pages); 嵌入文档 came (#831).
+-        assert_eq!(r.len(), 11);
++        assert_eq!(r.len(), 12);
+         assert!(filter_slash("zzz").is_empty());
+         assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
+         let r = filter_slash("list");
+diff --git a/src/editor/mod.rs b/src/editor/mod.rs
+index 7b6336a6d030e0c637a13b8fc1f680ed1527bb50..272264df54d5544243ab99a46d8298cae6cc4265 100644
+--- a/src/editor/mod.rs
++++ b/src/editor/mod.rs
+@@ -62,6 +62,7 @@ pub use fdl_core::editor::table_ops;
+ mod toc;
+ pub(crate) mod touch;
+ pub mod view;
++mod web_video;
+ 
+ /// What an editor asks of the window it is in, which it doesn't hold (`app::editor_host`, given
+ /// at the start): a board's link out followed there, and the document the window shows.
+diff --git a/src/editor/overlays.rs b/src/editor/overlays.rs
+index bdd681b36b6add942deea74a589ea6078aacec6d..f00d6462add990d7b582d5c0c86a84baf508b89a 100644
+--- a/src/editor/overlays.rs
++++ b/src/editor/overlays.rs
+@@ -128,6 +128,7 @@ pub fn kind_icon(k: &BlockKind) -> &'static str {
+         BlockKind::Image { .. } => "image",
+         BlockKind::Table(_) => "table",
+         BlockKind::Grid | BlockKind::Column { .. } => "columns-2",
++        BlockKind::Raw { .. } if super::web_video::shows(k) => "circle-play",
+         BlockKind::Raw { .. } => "file-text",
+         BlockKind::SubPageList => "list-tree",
+         BlockKind::Html(_) => "code",
+@@ -147,6 +148,7 @@ pub fn kind_color(k: &BlockKind) -> Hsla {
+         BlockKind::Divider | BlockKind::Callout { .. } => menus::ORANGE,
+         BlockKind::Image { .. } => menus::YELLOW,
+         BlockKind::Table(_) | BlockKind::DataTable(_) => menus::TEAL,
++        BlockKind::Raw { .. } if super::web_video::shows(k) => menus::WATHET,
+         BlockKind::Raw { .. } => menus::NEUTRAL,
+         BlockKind::Countdown(_) => menus::ORANGE,
+         BlockKind::Board(_) => menus::GREEN,
+@@ -447,6 +449,7 @@ impl Editor {
+         out.extend(self.table_toolbar(window, cx));
+         out.extend(self.image_toolbar(window, cx));
+         out.extend(self.file_toolbar(window, cx));
++        out.extend(self.video_toolbar(cx));
+         out.extend(self.link_card(window, cx));
+         out.extend(self.link_held(window, cx));
+         out.extend(self.comment_peek(cx));
+diff --git a/src/editor/render.rs b/src/editor/render.rs
+index fa338e1a8e975024c9d9429806a27d2561d4e746..83f29394b790d27aa0f8c336c6a5f397c801473d 100644
+--- a/src/editor/render.rs
++++ b/src/editor/render.rs
+@@ -703,6 +703,7 @@ impl R<'_> {
+             BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
+             BlockKind::Grid => self.grid(b, env, cx),
+             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
++            BlockKind::Raw { .. } if super::web_video::shows(&b.kind) => self.web_video(b, env, cx),
+             BlockKind::Raw { tag, .. } => div()
+                 .px(px(12.))
+                 .py(px(8.))
+@@ -2514,6 +2515,7 @@ impl Editor {
+         let t0 = web_time::Instant::now();
+         if self.html_focus.as_ref().is_some_and(|f| !f.is_focused(window)) { self.html_focus = None; }
+         if let Some(page) = self.html_page(window, cx) { return page }
++        self.keep_videos(window, cx);
+         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+         if let Some(page) = self.pdf_page(window, cx) { return page }
+         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+@@ -2748,6 +2750,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
+             BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
+             BlockKind::Grid => self.grid(b, env, cx),
+             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
++            BlockKind::Raw { .. } if super::web_video::shows(&b.kind) => self.web_video(b, env, cx),
+             BlockKind::Raw { tag, .. } => div()
+                 .px(px(12.))
+                 .py(px(8.))
+diff --git a/src/editor/view.rs b/src/editor/view.rs
+index 86beca27800a0e1acf28d71dea445218a792e870..8536b7e30ba3b1bd86b77ac0942d8c6ca8238483 100644
+--- a/src/editor/view.rs
++++ b/src/editor/view.rs
+@@ -452,6 +452,7 @@ pub struct Editor {
+     pub html_code: Option<Entity<Editor>>,
+     pub(super) source_index: Option<Box<super::html_preview::Source>>,
+     pub(super) html_views: super::html_preview::Views,
++    pub(super) videos: super::web_video::VideoUi,
+     pub(super) html_hover: Option<BlockId>,
+     pub(super) html_armed: Option<BlockId>,
+     pub(super) html_leave: Option<Task<()>>,
+@@ -897,6 +898,7 @@ impl Editor {
+             html_code: None,
+             source_index: None,
+             html_views: Default::default(),
++            videos: Default::default(),
+             html_hover: None,
+             html_armed: None,
+             html_leave: None,
+@@ -1105,6 +1107,7 @@ impl Editor {
+     }
+ 
+     fn changed_with_scroll(&mut self, intent: ScrollIntent, window: &mut Window, cx: &mut Context<Self>) {
++        self.videos.on = None;
+         if !self.core.extra.is_empty() && !self.multi_allowed() { self.core.extra.clear(); }
+         let reveal = intent == ScrollIntent::RevealCaret;
+         // `$x$` typed delimiters first turns into an equation once the caret leaves it.
+@@ -1625,6 +1628,7 @@ impl Editor {
+                 self.core.sel = Selection::caret(Pos::new(p, 0));
+                 self.core.select_block(id);
+             }
++            SlashKind::WebVideo => self.ask_video(window, cx),
+             SlashKind::Countdown => {
+                 let nid = self.core.insert_block(Block::new(BlockKind::Countdown(Default::default()), RichText::default()));
+                 let p = self.core.ensure_paragraph_after(nid);
+@@ -3003,6 +3007,7 @@ impl Editor {
+             self.slash = None;
+             return self.changed(window, cx);
+         }
++        if !plain && !prefs.paste_plain && text_clip && meta.is_none() && self.paste_video(text.as_deref(), window, cx) { return }
+         // A picture file copied in the Finder comes with a bitmap too (its icon, a small thumbnail):
+         // the file itself wins while it can be read; WeChat's, out of reach, still gives its bitmap
+         // (#450, from Acaibird's patch).
+@@ -3529,6 +3534,7 @@ impl Editor {
+             && cfg!(target_os = "macos") && matches!(self.core.kind_of(id), Some(BlockKind::Html(s)) if !s.source.is_empty() && s.view.embeds_page())) {
+             return
+         }
++        self.videos.on = None;
+         self.html_armed = None;
+         self.restore_multi_ime();
+         if self.start_multi(ev, window, cx) { return }
+diff --git a/src/editor/web_video.rs b/src/editor/web_video.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bec6a18a87b6806badede69d07123d62d90de25
+--- /dev/null
++++ b/src/editor/web_video.rs
+@@ -0,0 +1,375 @@
++//! 网页视频: the player of a video on another site, in the page (`fdl_core::web_video`: which sites, and how the
++//! block is kept). Its address pasted on an empty line becomes one (⌘Z: the link again), as do 「/」 › 网页视频 and a
++//! link's 更多 › 转为视频. The site's player page is loaded as it is, with nothing put into it, in a WebKit view of
++//! its own that keeps no cookies. It goes on playing while the note is scrolled or written in, and goes with the
++//! note. With 自动下载网络图片 off it loads only once clicked, as a picture does. Off macOS, and where a page is only pictured (版本历史, a dragged block), a still card.
++use super::{core::{EditKind, Pos, Selection}, overlays::{Probe, at}, render::{Env, R}, view::{BlockAct, Editor}};
++use crate::design::{Button, ButtonGroupSeparator, ButtonSize, Toolbar};
++use crate::design::toolbar::{TOOLBAR_H, toolbar_layout, w as tw};
++use crate::editor_theme::Theme;
++use crate::editor_ui::{TipExt, ToastKind};
++use crate::l10n::tr;
++use crate::model::{Block, BlockId, BlockKind, Marks};
++use fdl_core::web_video;
++use gpui::{prelude::FluentBuilder, *};
++
++pub(super) fn shows(kind: &BlockKind) -> bool { web_video::address(kind).is_some() }
++
++#[derive(Default)]
++pub struct VideoUi {
++    /// The link panel is open for a video's address (「/」 › 网页视频).
++    pub(super) asking: bool,
++    /// The player pressed last, whose toolbar shows until a press elsewhere, an edit or esc.
++    pub(super) on: Option<BlockId>,
++    /// Asked for with a click while 自动下载网络图片 is off.
++    asked: std::collections::HashSet<BlockId>,
++    /// The players of this note, alive while the note is drawn (`keep_videos`).
++    #[cfg(target_os = "macos")]
++    players: std::rc::Weak<native::Players>,
++}
++
++fn open_page(url: &str, cx: &mut App) {
++    if crate::devtools::scripted() { eprintln!("devtools: open {url}") } else { crate::urls::open(cx, url); }
++}
++
++impl Editor {
++    /// The list lets go of rows out of view; the players belong to the note, so one being listened to plays on.
++    pub(super) fn keep_videos(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
++        #[cfg(target_os = "macos")]
++        {
++            let kept = _window.use_keyed_state(("web-videos", _cx.entity_id()), _cx, |_, _| std::rc::Rc::<native::Players>::default());
++            let players = kept.read(_cx).clone();
++            players.borrow_mut().retain(|id, _| self.core.kind_of(*id).is_some_and(shows));
++            self.videos.players = std::rc::Rc::downgrade(&players);
++        }
++    }
++
++    /// A press on a player: its toolbar comes up, the caret stays where it is.
++    fn press_video(&mut self, id: BlockId, cx: &mut Context<Self>) {
++        (self.menu, self.slash, self.videos.on) = (None, None, Some(id));
++        self.core.clear_block_sel();
++        cx.notify();
++    }
++
++    /// ⌘V of a video's address on an empty line: the link, then the video, so ⌘Z leaves the link.
++    pub(super) fn paste_video(&mut self, text: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> bool {
++        if !cfg!(target_os = "macos") || self.markdown || self.card.is_some() || self.core.in_block_mode() || !self.core.sel.is_collapsed() { return false }
++        let id = self.core.sel.head.block;
++        if !self.core.block(id).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty()) || self.core.cell_of(id).is_some() { return false }
++        let Some(url) = text.and_then(web_video::pasted) else { return false };
++        self.core.checkpoint(EditKind::Other);
++        self.core.break_coalescing();
++        if let Some(t) = self.core.text_mut(id) { t.push(&url, Marks { link: Some(url.clone()), ..Default::default() }) }
++        self.core.sel = Selection::caret(Pos::new(id, url.len()));
++        self.core.link_to_video(id, &url);
++        self.slash = None;
++        self.changed(window, cx);
++        true
++    }
++
++    /// 「/」 › 网页视频: the link panel, for the address alone.
++    pub(super) fn ask_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let h = self.core.sel.head;
++        self.open_link_panel(h.block, h.offset..h.offset, true, window, cx);
++        self.videos.asking = true;
++    }
++
++    pub(super) fn submit_video(&mut self, block: BlockId, window: &mut Window, cx: &mut Context<Self>) {
++        let typed = self.link_field.read(cx).text.trim().to_string();
++        let Some(url) = web_video::pasted(&typed).or_else(|| web_video::pasted(&format!("https://{typed}"))) else {
++            return self.toast_kind(ToastKind::Info, tr("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", "Works with video links from YouTube, Bilibili, Tencent Video and Vimeo"), cx)
++        };
++        self.close_link_panel(window, cx);
++        self.core.link_to_video(block, &url);
++        self.changed(window, cx);
++    }
++
++    /// A link's 更多 › 转为视频.
++    pub(super) fn show_video(&mut self, block: BlockId, url: &str, window: &mut Window, cx: &mut Context<Self>) {
++        self.hide_link_card(cx);
++        self.core.link_to_video(block, url);
++        window.focus(&self.focus, cx);
++        self.changed(window, cx);
++    }
++
++    /// Over the player clicked: 链接视图 · 复制链接 · 在浏览器中打开 · 删除.
++    pub(super) fn video_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
++        let id = self.videos.on?;
++        if self.menu.is_some() || self.slash.is_some() || self.block_drag.is_some() { return None }
++        let url = web_video::address(self.core.kind_of(id)?)?;
++        let (rect, vp) = (self.probed(Probe::Block(id))?, self.list.viewport_bounds());
++        if !rect.intersects(&vp) || rect.top() < vp.top() { return None }
++        let btn = |key: &'static str, icon: &'static str, tip: &'static str| Button::ghost(key).sized(ButtonSize::Sm).editor_icon(icon).tip_above(tip, None);
++        let act = |f: Box<dyn Fn(&mut Editor, &mut Window, &mut Context<Editor>)>| cx.listener(move |e, _: &MouseDownEvent, w, cx| { cx.stop_propagation(); w.prevent_default(); f(e, w, cx) });
++        let (copied, page) = (url.clone(), url);
++        let mut widths = vec![tw::BUTTON; 2];
++        let bar = Toolbar::new("video-toolbar").on_mouse_down(MouseButton::Left, |_, w, cx| { cx.stop_propagation(); w.prevent_default(); })
++            .when(!self.read_only, |d| d.child(btn("wv-link", "view-text", crate::l10n::text("链接视图")).on_mouse_down(MouseButton::Left, act(Box::new(move |e, w, cx| {
++                e.core.video_to_link(id);
++                w.focus(&e.focus, cx);
++                e.changed_preserving_viewport(w, cx);
++            })))))
++            .child(btn("wv-copy", "copy", tr("复制链接", "Copy link")).on_mouse_down(MouseButton::Left, act(Box::new(move |e, _, cx| {
++                crate::clipboard::write_text(copied.clone(), cx);
++                e.toast(tr("链接已复制", "Link copied"), cx);
++            }))))
++            .child(btn("wv-open", "globe", tr("在浏览器中打开", "Open in Browser")).on_mouse_down(MouseButton::Left, act(Box::new(move |_, _, cx| open_page(&page, cx)))))
++            .when(!self.read_only, |d| d.child(ButtonGroupSeparator::new()).child(btn("wv-delete", "bin", crate::l10n::text("删除")).on_mouse_down(MouseButton::Left, act(Box::new(move |e, w, cx| {
++                w.focus(&e.focus, cx);
++                e.core.select_block(id);
++                e.block_menu_action(id, BlockAct::Delete, w, cx);
++            })))));
++        if !self.read_only { widths.extend([tw::BUTTON, tw::SEPARATOR, tw::BUTTON]) }
++        let (_, width) = toolbar_layout(&widths);
++        let y = (rect.top() - px(TOOLBAR_H + 8.)).max(vp.top() + px(4.));
++        Some(at(self.rel(point(rect.center().x - px(width / 2.), y)), Anchor::TopLeft, bar))
++    }
++}
++
++impl R<'_> {
++    pub(super) fn web_video(&self, b: &Block, env: Env, cx: &mut Context<Editor>) -> AnyElement {
++        let (id, url) = (b.id, web_video::address(&b.kind).unwrap_or_default());
++        let width = if env.width > 0. { env.width } else { self.ed.content_width() };
++        let boxes = self.ed.file.boxes.clone();
++        let frame = div().id(("web-video", id.0)).relative().w_full().h(px((width * 9. / 16.).round())).overflow_hidden()
++            .when(!self.ghost, |d| d.child(canvas(move |bounds, _, _| { boxes.borrow_mut().insert(id, bounds); }, |_, _, _, _| {}).absolute().inset_0()));
++        #[cfg(target_os = "macos")]
++        if !self.ghost && !self.ed.preview && let Some(players) = self.ed.videos.players.upgrade() {
++            if !crate::prefs::prefs().remote_images && !self.ed.videos.asked.contains(&id) {
++                return frame.child(card(url).id(("web-video-load", id.0)).cursor_pointer().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
++                    .on_click(cx.listener(move |e, _, _, cx| { e.videos.asked.insert(id); cx.notify(); }))).into_any_element()
++            }
++            // WebKit's view is square: the page's colour over its corners rounds it (where that is what lies behind)
++            let r = crate::design::R;
++            return frame.child(Player { id, url, players, owner: cx.entity().downgrade() })
++                // over the view, so told of a press before WebKit has it (`NativeView`)
++                .child(div().absolute().inset_0().on_mouse_down(MouseButton::Left, cx.listener(move |e, _, _, cx| e.press_video(id, cx))))
++                .when(!env.in_callout && !env.cell, |d| d.child(div().absolute().inset(px(-r)).rounded(px(r * 2.)).border(px(r)).border_color(Theme::bg_body())))
++                .into_any_element()
++        }
++        let _ = cx;
++        frame.child(card(url)).into_any_element()
++    }
++}
++
++fn card(words: impl Into<SharedString>) -> Div {
++    div().size_full().px(px(24.)).flex().flex_col().items_center().justify_center().gap(px(10.)).bg(Theme::bg_overlay()).rounded(px(crate::design::R))
++        .child(crate::editor_ui::icon("circle-play", 32., Theme::icon()))
++        .child(div().max_w_full().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption()).text_ellipsis().whitespace_nowrap().overflow_hidden().child(words.into()))
++}
++
++#[cfg(target_os = "macos")]
++#[derive(IntoElement)]
++struct Player { id: BlockId, url: String, players: std::rc::Rc<native::Players>, owner: WeakEntity<Editor> }
++
++#[cfg(target_os = "macos")]
++impl RenderOnce for Player {
++    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
++        let Self { id, url, players, owner } = self;
++        let had = players.borrow().get(&id).cloned();
++        let page = had.unwrap_or_else(|| {
++            let page = cx.new(|cx| native::Page::new(window, cx, owner.clone(), id));
++            players.borrow_mut().insert(id, page.clone());
++            page
++        });
++        let ready = page.read(cx).as_ref().is_some_and(|p| p.ready);
++        match page.update(cx, |p, cx| p.as_mut().map(|p| p.show(&url, cx))) {
++            Some(Some(view)) => div().relative().size_full().child(view).when(!ready, |d| d.child(div().absolute().inset_0().bg(Theme::bg_body()).child(card(url)))).on_action(move |_: &super::keymap::Escape, window, cx| { let _ = owner.update(cx, |e, cx| { e.videos.on = None; e.close_menu_focus(window, cx) }); }).into_any_element(),
++            // not reached: another try with a click
++            Some(None) => card(tr("视频加载失败，点击重试", "The video didn’t load. Click to try again.")).id("web-video-retry").cursor_pointer()
++                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
++                .on_click(move |_, _, cx| { players.borrow_mut().remove(&id); let _ = owner.update(cx, |_, cx| cx.notify()); }).into_any_element(),
++            None => card(url).into_any_element(),
++        }
++    }
++}
++
++#[cfg(target_os = "macos")]
++mod native {
++    use super::*;
++    use crate::printing::native::ns_string;
++    use core_graphics::geometry::{CGPoint, CGRect, CGSize};
++    use futures::{StreamExt, channel::mpsc::{UnboundedSender, unbounded}};
++    use objc::{class, declare::ClassDecl, msg_send, rc::StrongPtr, runtime::{BOOL, Class, NO, Object, Sel, YES}, sel, sel_impl};
++    use std::{cell::RefCell, collections::HashMap, ptr::{NonNull, null_mut}};
++
++    pub(super) type Players = RefCell<HashMap<BlockId, Entity<Option<Page>>>>;
++
++    enum Event { Hover(bool), Wheel(f32), Open(String), Ready, Failed }
++    thread_local! {
++        /// By delegate: where a player's events go, and the player's address.
++        static SEATS: RefCell<HashMap<usize, (UnboundedSender<Event>, String)>> = Default::default();
++    }
++
++    fn tell(delegate: *const Object, ev: Event) { SEATS.with(|s| if let Some((tx, _)) = s.borrow().get(&(delegate as usize)) { let _ = tx.unbounded_send(ev); }) }
++
++    unsafe fn string(s: *mut Object) -> String {
++        let c: *const std::os::raw::c_char = if s.is_null() { std::ptr::null() } else { unsafe { msg_send![s, UTF8String] } };
++        if c.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(c) }.to_string_lossy().into_owned() }
++    }
++
++    /// Whether the player's page follows a navigation itself; one to the video's own site goes to the browser.
++    unsafe fn follows(this: &Object, action: *mut Object) -> bool {
++        unsafe {
++            let frame: *mut Object = msg_send![action, targetFrame];
++            let main: BOOL = if frame.is_null() { YES } else { msg_send![frame, isMainFrame] };
++            if main == NO { return true }
++            let request: *mut Object = msg_send![action, request];
++            let url: *mut Object = msg_send![request, URL];
++            let to = string(msg_send![url, absoluteString]);
++            let Some(player) = SEATS.with(|s| s.borrow().get(&(this as *const _ as usize)).map(|s| s.1.clone())) else { return false };
++            match web_video::goes(&player, &to, frame.is_null()) {
++                web_video::Goes::Here => true,
++                web_video::Goes::Browser => { tell(this, Event::Open(to)); false }
++                web_video::Goes::Nowhere => false,
++            }
++        }
++    }
++
++    extern "C" fn decide(this: &Object, _: Sel, _: *mut Object, action: *mut Object, reply: *mut Object) {
++        unsafe { (*reply.cast::<block2::Block<dyn Fn(isize)>>()).call((follows(this, action) as isize,)) }
++    }
++
++    extern "C" fn new_window(this: &Object, _: Sel, _: *mut Object, _: *mut Object, action: *mut Object, _: *mut Object) -> *mut Object {
++        unsafe { follows(this, action) };
++        null_mut()
++    }
++
++    extern "C" fn failed(this: &Object, _: Sel, _: *mut Object, _: *mut Object, error: *mut Object) {
++        // −999: stopped by us, a navigation refused above among them
++        let code: isize = unsafe { msg_send![error, code] };
++        if code != -999 && code != 102 { tell(this, Event::Failed) }
++    }
++
++    extern "C" fn came(this: &Object, _: Sel, _: *mut Object, _: *mut Object) { tell(this, Event::Ready) }
++
++    extern "C" fn crossed(this: &Object, sel: Sel, _: *mut Object) { tell(this, Event::Hover(sel != sel!(mouseExited:))) }
++
++    fn delegate() -> &'static Class {
++        if let Some(c) = Class::get("QuietWebVideoDelegate") { return c }
++        let mut c = ClassDecl::new("QuietWebVideoDelegate", class!(NSObject)).expect("video delegate");
++        unsafe {
++            for s in [sel!(mouseEntered:), sel!(mouseExited:)] { c.add_method(s, crossed as extern "C" fn(&Object, Sel, *mut Object)); }
++            c.add_method(sel!(webView:decidePolicyForNavigationAction:decisionHandler:), decide as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object));
++            c.add_method(sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
++                new_window as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object, *mut Object) -> *mut Object);
++            c.add_method(sel!(webView:didCommitNavigation:), came as extern "C" fn(&Object, Sel, *mut Object, *mut Object));
++            c.add_method(sel!(webView:didFailProvisionalNavigation:withError:), failed as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object));
++        }
++        c.register()
++    }
++
++    /// A press on a window in the back reaches the player; the wheel over it scrolls the note.
++    fn view_class() -> &'static Class {
++        if let Some(c) = Class::get("QuietWebVideoView") { return c }
++        extern "C" fn accepts(_: &Object, _: Sel, _: *mut Object) -> BOOL { YES }
++        extern "C" fn wheel(this: &Object, _: Sel, event: *mut Object) {
++            unsafe {
++                let (dy, precise): (f64, BOOL) = (msg_send![event, scrollingDeltaY], msg_send![event, hasPreciseScrollingDeltas]);
++                let delegate: *mut Object = msg_send![this, navigationDelegate];
++                if dy != 0. { tell(delegate, Event::Wheel((-dy * if precise == NO { 20. } else { 1. }) as f32)) }
++            }
++        }
++        let mut c = ClassDecl::new("QuietWebVideoView", class!(WKWebView)).expect("video view");
++        unsafe {
++            c.add_method(sel!(acceptsFirstMouse:), accepts as extern "C" fn(&Object, Sel, *mut Object) -> BOOL);
++            c.add_method(sel!(scrollWheel:), wheel as extern "C" fn(&Object, Sel, *mut Object));
++        }
++        c.register()
++    }
++
++    pub(super) struct Page {
++        view: NativeView,
++        web: StrongPtr,
++        delegate: StrongPtr,
++        url: String,
++        pub(super) ready: bool,
++        failed: bool,
++        _focus: Subscription,
++    }
++
++    impl Drop for Page {
++        fn drop(&mut self) {
++            SEATS.with(|s| { s.borrow_mut().remove(&(*self.delegate as usize)); });
++            // WebKit lets go of the page a moment after us: quiet at once
++            unsafe { let _: () = msg_send![*self.web, pauseAllMediaPlaybackWithCompletionHandler: null_mut::<Object>()]; }
++        }
++    }
++
++    impl Page {
++        pub(super) fn new(window: &mut Window, cx: &mut Context<Option<Self>>, owner: WeakEntity<Editor>, id: BlockId) -> Option<Self> {
++            unsafe {
++                let config = StrongPtr::new(msg_send![class!(WKWebViewConfiguration), new]);
++                let store: *mut Object = msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
++                let _: () = msg_send![*config, setWebsiteDataStore: store];
++                // WKAudiovisualMediaTypeAll: nothing plays before a click
++                let _: () = msg_send![*config, setMediaTypesRequiringUserActionForPlayback: usize::MAX];
++                let options: *mut Object = msg_send![*config, preferences];
++                let _: () = msg_send![options, setJavaScriptCanOpenWindowsAutomatically: NO];
++                let full: BOOL = msg_send![options, respondsToSelector: sel!(setElementFullscreenEnabled:)];
++                if full != NO { let _: () = msg_send![options, setElementFullscreenEnabled: YES]; }
++                let policy = StrongPtr::new(msg_send![delegate(), new]);
++                let frame = CGRect::new(&CGPoint::new(0., 0.), &CGSize::new(1., 1.));
++                let web: *mut Object = msg_send![view_class(), alloc];
++                let web = StrongPtr::new(msg_send![web, initWithFrame: frame configuration: *config]);
++                let _: () = msg_send![*web, setNavigationDelegate: *policy];
++                let _: () = msg_send![*web, setUIDelegate: *policy];
++                let ink: *mut Object = msg_send![class!(NSColor), blackColor];
++                let _: () = msg_send![*web, setUnderPageBackgroundColor: ink];
++                let view = NativeView::new(NonNull::new((*web).cast())?, window, cx).ok()?;
++                let area: *mut Object = msg_send![class!(NSTrackingArea), alloc];
++                // MouseEnteredAndExited | ActiveAlways | InVisibleRect
++                let area = StrongPtr::new(msg_send![area, initWithRect: frame options: 0x281usize owner: *policy userInfo: null_mut::<Object>()]);
++                let _: () = msg_send![*web, addTrackingArea: *area];
++                let focus = view.focus_handle(cx);
++                let (held, ed) = (focus.clone(), owner.clone());
++                let sub = cx.on_focus(&focus, window, move |_, _, cx| {
++                    let _ = ed.update(cx, |e, cx| {
++                        // the editor's keys stand aside for the player's
++                        e.html_focus = Some(held.clone());
++                        cx.notify();
++                    });
++                });
++                let (tx, mut rx) = unbounded();
++                SEATS.with(|s| { s.borrow_mut().insert(*policy as usize, (tx, String::new())); });
++                cx.spawn_in(window, async move |this, cx| {
++                    while let Some(ev) = rx.next().await {
++                        if matches!(ev, Event::Ready | Event::Failed) && this.update(cx, |p, _| if let Some(p) = p { (p.ready, p.failed) = (true, matches!(ev, Event::Failed)) }).is_err() { break }
++                        if owner.update_in(cx, |e, _, cx| match ev {
++                            Event::Hover(on) => e.hover_html(id, on, cx),
++                            Event::Wheel(y) => { e.wheel_stops_glide(); e.list.scroll_by(px(y)); cx.notify() }
++                            Event::Open(url) => open_page(&url, cx),
++                            Event::Ready | Event::Failed => cx.notify(),
++                        }).is_err() { break }
++                    }
++                }).detach();
++                view.reserve_action::<crate::shell::FindInDoc>();
++                view.reserve_action::<crate::editor::keymap::Escape>();
++                Some(Self { view, web, delegate: policy, url: String::new(), ready: false, failed: false, _focus: sub })
++            }
++        }
++
++        /// The view with `url`'s player in it; None when that couldn't be reached.
++        pub(super) fn show(&mut self, url: &str, cx: &mut Context<Option<Self>>) -> Option<NativeView> {
++            if self.url != url && let Some(player) = web_video::player(url) {
++                (self.url, self.ready, self.failed) = (url.to_string(), false, false);
++                unsafe {
++                    let to: *mut Object = msg_send![class!(NSURL), URLWithString: ns_string(&player)];
++                    let request: *mut Object = msg_send![class!(NSMutableURLRequest), requestWithURL: to];
++                    // YouTube plays only for a page that says who it is ("Error 153"); an app says its identifier
++                    // (developers.google.com/youtube/terms/required-minimum-functionality)
++                    if player.starts_with("https://www.youtube") {
++                        let bundle: *mut Object = msg_send![class!(NSBundle), mainBundle];
++                        let app = string(msg_send![bundle, bundleIdentifier]);
++                        let app = format!("https://{}", if app.is_empty() { "quiet.md" } else { &app });
++                        let _: () = msg_send![request, setValue: ns_string(&app) forHTTPHeaderField: ns_string("Referer")];
++                    }
++                    SEATS.with(|s| if let Some(s) = s.borrow_mut().get_mut(&(*self.delegate as usize)) { s.1 = player });
++                    let _: *mut Object = msg_send![*self.web, loadRequest: request];
++                }
++            }
++            self.view.set_background(Theme::bg_body(), cx);
++            (!self.failed).then(|| self.view.clone())
++        }
++    }
++}
+diff --git a/src/folder_page.rs b/src/folder_page.rs
+index 5ee2f0ac290bf5afeb8cca7f3089a24644c54b12..dd2a63967e84a71ad4505a23f2d06462b5c5431a 100644
+--- a/src/folder_page.rs
++++ b/src/folder_page.rs
+@@ -452,6 +452,7 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, ink: Option<Hsla>, quot
+         }
+         // a 数据库: its grid as it shows, cut at the tallest card
+         BlockKind::DataTable(_) => return node.children(th.grids.get(&b.id).map(|g| g.element(s, GRID_ROOM))).into_any_element(),
++        BlockKind::Raw { tag, .. } if tag == "iframe" => return node.h(px(160. * s)).rounded(px(8. * s)).bg(Theme::bg_overlay()).flex().items_center().justify_center().child(icon("circle-play", 32. * s, Theme::icon())).into_any_element(),
+         BlockKind::Raw { tag, .. } => return node.p(px(8. * s)).rounded(px(8. * s)).bg(Theme::bg_overlay()).text_color(Theme::text_caption()).child(crate::localized_format!("<{tag}> 已保留的内容", "<{tag}> Preserved content")).into_any_element(),
+         _ => {}
+     }
+diff --git a/src/l10n/en.rs b/src/l10n/en.rs
+index dde32c591237f5261b8d526e5d56f00f92f30078..095dbe58019cae67e1ac3747d35ad8b2627a498e 100644
+--- a/src/l10n/en.rs
++++ b/src/l10n/en.rs
+@@ -115,6 +115,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
+         "收起" => "Collapse",
+         "选择语言" => "Choose language",
+         "视频或文件" => "Video or file",
++        "网页视频" => "Web video",
+         "清除格式" => "Clear formatting",
+         "转换为" => "Turn into",
+         "向上插入" => "Insert above",
+diff --git a/src/l10n/strings/mod.rs b/src/l10n/strings/mod.rs
+index 44e4c2b73c0aebf70946c2f751b1e59857dc781d..bc189f3e93c310f1047e9ecbdba4ee7a70318752 100644
+--- a/src/l10n/strings/mod.rs
++++ b/src/l10n/strings/mod.rs
+@@ -15,6 +15,7 @@ mod design;
+ mod core;
+ mod common;
+ mod unsplash;
++mod web_video;
+ 
+ /// A Chinese key and its translations in [`LANGS`]'s order, "" where there is none yet.
+ pub type Row = (&'static str, [&'static str; 8]);
+@@ -23,7 +24,7 @@ pub type Row = (&'static str, [&'static str; 8]);
+ pub const LANGS: [&str; 8] = ["zh-TW", "ja", "ko", "fr", "es", "ar", "tr", "vi"];
+ /// Every feature's strings, in this order. A text two templates fit (`refill_any` takes the first:
+ /// `{} 项`, `这 {} 项`) has them both in `common`, in the order the tables always had them.
+-pub const ALL: [&[Row]; 13] = [common::STRINGS, shell::STRINGS, folders::STRINGS, editor::STRINGS, table::STRINGS, board::STRINGS, sync::STRINGS, files::STRINGS, mobile_web::STRINGS, agent::STRINGS, design::STRINGS, core::STRINGS, unsplash::STRINGS];
++pub const ALL: [&[Row]; 14] = [common::STRINGS, shell::STRINGS, folders::STRINGS, editor::STRINGS, table::STRINGS, board::STRINGS, sync::STRINGS, files::STRINGS, mobile_web::STRINGS, agent::STRINGS, design::STRINGS, core::STRINGS, unsplash::STRINGS, web_video::STRINGS];
+ 
+ /// The strings of the language at `i` in [`LANGS`].
+ pub fn of(i: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
+diff --git a/src/l10n/strings/web_video.rs b/src/l10n/strings/web_video.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..702ef95def4219ca20fd49d4ba99f57af33f0c5d
+--- /dev/null
++++ b/src/l10n/strings/web_video.rs
+@@ -0,0 +1,7 @@
++//! 网页视频: the Chinese key, then 繁體中文, 日本語, 한국어, Français, Español, العربية, Türkçe, Tiếng Việt.
++pub(super) const STRINGS: &[super::Row] = &[
++    ("网页视频", ["網頁影片", "Web 動画", "웹 동영상", "Vidéo web", "Vídeo web", "فيديو ويب", "Web videosu", "Video web"]),
++    ("转为视频", ["轉為影片", "動画として表示", "동영상으로 보기", "Afficher la vidéo", "Mostrar como vídeo", "عرض كفيديو", "Video olarak göster", "Hiện dưới dạng video"]),
++    ("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", ["支援 YouTube、嗶哩嗶哩、騰訊視頻和 Vimeo 的影片連結", "YouTube、Bilibili、Tencent Video、Vimeo の動画リンクに対応しています", "YouTube, Bilibili, Tencent Video, Vimeo 동영상 링크를 지원합니다", "Accepte les liens vidéo de YouTube, Bilibili, Tencent Video et Vimeo", "Admite enlaces de vídeo de YouTube, Bilibili, Tencent Video y Vimeo", "يدعم روابط الفيديو من YouTube وBilibili وTencent Video وVimeo", "YouTube, Bilibili, Tencent Video ve Vimeo video bağlantılarını destekler", "Hỗ trợ liên kết video từ YouTube, Bilibili, Tencent Video và Vimeo"]),
++    ("视频加载失败，点击重试", ["影片載入失敗，點一下重試", "動画を読み込めませんでした。クリックで再試行します。", "동영상을 불러오지 못했습니다. 클릭하여 다시 시도하세요.", "La vidéo n’a pas pu être chargée. Cliquez pour réessayer.", "No se pudo cargar el vídeo. Haz clic para reintentar.", "تعذّر تحميل الفيديو. انقر للمحاولة مجددًا.", "Video yüklenemedi. Yeniden denemek için tıklayın.", "Không tải được video. Nhấp để thử lại."]),
++];
+diff --git a/tools/harness/web_video.py b/tools/harness/web_video.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc1a4b9b9e64805a671714a9a861c0a80f4259f6
+--- /dev/null
++++ b/tools/harness/web_video.py
+@@ -0,0 +1,54 @@
++"""网页视频 (src/editor/web_video.rs): a video's address becomes its player, and back.
++
++With 自动下载网络图片 off, so nothing here goes online: a player is a still card until clicked. The address pasted on an
++empty line becomes a video, ⌘Z leaves the link, ⌘⇧Z the video again; pasted after words it stays an address; one of
++another site stays an address; 「/」 › 网页视频 takes a bare address and says no to another site's. What is written to
++the note is checked each time.
++
++Build with --release --features devtools, then run this file (macOS). FDL_BIN selects another build. Only scratch libraries are used.
++"""
++from pathlib import Path
++import json
++import subprocess
++import sys
++
++from hlib import scratch_dir
++
++here = Path(__file__).resolve().parent
++work = scratch_dir("quiet-web-video-")
++BILI, OTHER = "https://www.bilibili.com/video/BV1s52gziE71", "https://example.com/video"
++FRAME = f'<iframe url="{BILI}"/>'
++
++
++def run(name, steps, clip=BILI):
++    source = work / name / "source"
++    (source / ".quiet").mkdir(parents=True)
++    (source / ".quiet" / "preferences.json").write_text(json.dumps({"language": "zh", "english": False, "seen_version": "9.9.9",
++        "auto_update": False, "usage_stats": False, "crash_reports": False, "remote_images": False}))
++    (source / "Start.xml").write_text("<title>Start</title>\n<p>文字</p>\n<p></p>\n")
++    (work / name / "clip.txt").write_text(clip)
++    script, out = work / name / "script.txt", work / name / "run"
++    # the caret on the empty line, under the words
++    start = ["resize 1000 760", "wait 900", "row Start", "wait 500", "click 600 188", "wait 200", "key end", "key down", "wait 100", f"clip text {work / name / 'clip.txt'}"]
++    script.write_text("\n".join([*start, *steps, "wait 400", "key cmd-s", "wait 600"]) + "\n")
++    code = subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), str(out)]).returncode
++    log = (out / "log").read_text(errors="replace")
++    assert code == 0 and "PANIC" not in log, f"{name} failed:\n{log[-1500:]}"
++    return (out / "lib" / "Start.xml").read_text()
++
++
++paste = ["key cmd-v", "wait 400"]
++got = run("paste", paste)
++assert FRAME in got, f"a pasted address is no video:\n{got}"
++got = run("undo", [*paste, "key cmd-z"])
++assert "<iframe" not in got and f'<a href="{BILI}">' in got, f"⌘Z leaves no link:\n{got}"
++got = run("redo", [*paste, "key cmd-z", "wait 200", "key cmd-shift-z"])
++assert FRAME in got, f"⌘⇧Z brings no video back:\n{got}"
++got = run("words", ["key up", "key end", *paste])
++assert "<iframe" not in got and BILI in got, f"an address pasted after words:\n{got}"
++got = run("other", paste, OTHER)
++assert "<iframe" not in got and OTHER in got, f"another site's address:\n{got}"
++slash = ["type /网页视频", "wait 300", "key enter", "wait 400"]
++got = run("slash", [*slash, f"type {OTHER}", "key enter", "wait 300", "key cmd-a", f"type {BILI.removeprefix('https://')}", "key enter"])
++assert FRAME in got and OTHER not in got, f"「/」 › 网页视频:\n{got}"
++print(f"web video: pasted, undone, redone, left alone in words, and from 「/」 ({work})")

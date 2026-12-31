@@ -902,7 +902,7 @@ index 305228a083e287ef4480b48a205e294ad547d04d..44e4c2b73c0aebf70946c2f751b1e598
  pub fn of(i: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
 diff --git a/src/l10n/strings/unsplash.rs b/src/l10n/strings/unsplash.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..434b74633650051b729ca72b211a9147a89cc352
+index 0000000000000000000000000000000000000000..45cb3e71443e9f13e208a0e8d0c8451d6a75f69d
 --- /dev/null
 +++ b/src/l10n/strings/unsplash.rs
 @@ -0,0 +1,21 @@
@@ -924,8 +924,8 @@ index 0000000000000000000000000000000000000000..434b74633650051b729ca72b211a9147
 +    ("加载更多", ["載入更多", "さらに読み込む", "더 불러오기", "En charger plus", "Cargar más", "تحميل المزيد", "Daha fazla yükle", "Tải thêm"]),
 +    ("图片下载失败，请重试", ["圖片下載失敗，請重試", "写真をダウンロードできませんでした。もう一度お試しください。", "사진을 내려받지 못했습니다. 다시 시도하세요.", "La photo n’a pas pu être téléchargée. Réessayez.", "No se pudo descargar la foto. Inténtalo de nuevo.", "تعذّر تنزيل الصورة. حاول مرة أخرى.", "Fotoğraf indirilemedi. Yeniden deneyin.", "Không tải được ảnh. Hãy thử lại."]),
 +    ("已连接 Unsplash，这一小时还可以请求 {} 次（共 {} 次）", ["已連線到 Unsplash，這一小時還可以請求 {} 次（共 {} 次）", "Unsplash に接続しました。この1時間の残りリクエスト：{} / {}", "Unsplash에 연결됨: 이번 시간 남은 요청 {} / {}", "Connecté à Unsplash : {} requêtes restantes sur {} cette heure", "Conectado a Unsplash: quedan {} de {} solicitudes esta hora", "تم الاتصال بـ Unsplash: بقي {} من {} طلبات هذه الساعة", "Unsplash’e bağlanıldı: bu saat kalan istek {} / {}", "Đã kết nối Unsplash: còn {} / {} lượt yêu cầu trong giờ này"]),
-+    ("填写后，选封面时可以搜索 Unsplash 的图片。在 Unsplash 新建一个应用，复制它的 Access Key，不需要 Application ID 和 Secret Key。只保存在这台电脑上。", ["填寫後，選封面時可以搜尋 Unsplash 的圖片。在 Unsplash 新增一個應用程式，複製它的 Access Key，不需要 Application ID 和 Secret Key。只儲存在這台電腦上。", "入力すると、カバーを選ぶときに Unsplash の写真を検索できます。Unsplash でアプリを作成し、その Access Key をコピーしてください。Application ID と Secret Key は不要です。このコンピュータにのみ保存されます。", "입력하면 커버를 고를 때 Unsplash 사진을 검색할 수 있습니다. Unsplash에서 앱을 만들고 Access Key를 복사하세요. Application ID와 Secret Key는 필요 없습니다. 이 컴퓨터에만 저장됩니다.", "Permet de chercher une photo de couverture sur Unsplash. Créez une application sur Unsplash et copiez sa Access Key ; l’Application ID et la Secret Key sont inutiles. Conservée sur cet ordinateur uniquement.", "Permite buscar en Unsplash una foto de portada. Crea una aplicación en Unsplash y copia su Access Key; no hacen falta el Application ID ni la Secret Key. Se guarda solo en este ordenador.", "يتيح البحث عن صورة غلاف في Unsplash. أنشئ تطبيقًا على Unsplash وانسخ Access Key الخاص به؛ لا حاجة إلى Application ID ولا Secret Key. يُحفظ على هذا الكمبيوتر فقط.", "Kapak için Unsplash fotoğraflarında arama yapmanızı sağlar. Unsplash’te bir uygulama oluşturup Access Key’ini kopyalayın; Application ID ve Secret Key gerekmez. Yalnızca bu bilgisayarda saklanır.", "Cho phép tìm ảnh bìa trên Unsplash. Tạo một ứng dụng trên Unsplash và sao chép Access Key; không cần Application ID và Secret Key. Chỉ lưu trên máy tính này."]),
-+    ("Unsplash 限制每小时的请求次数，新应用是 50 次。每次搜索、加载更多和换上封面各用一次，显示图片不算。同样的搜索一天内不会重复请求。", ["Unsplash 限制每小時的請求次數，新應用程式是 50 次。每次搜尋、載入更多和換上封面各用一次，顯示圖片不算。同樣的搜尋一天內不會重複請求。", "Unsplash は1時間あたりのリクエスト数を制限しており、新しいアプリでは50回です。検索、さらに読み込む、カバーの設定でそれぞれ1回使い、写真の表示は数えません。同じ検索は1日以内に再送しません。", "Unsplash는 시간당 요청 수를 제한하며 새 앱은 50회입니다. 검색, 더 불러오기, 커버 설정에 각각 1회를 쓰고 사진 표시는 세지 않습니다. 같은 검색은 하루 안에 다시 보내지 않습니다.", "Unsplash limite les requêtes par heure : 50 pour une nouvelle application. Chaque recherche, chargement et couverture en utilise une ; afficher les photos n’en utilise pas. Une même recherche n’est pas renvoyée dans la journée.", "Unsplash limita las solicitudes por hora: 50 para una aplicación nueva. Cada búsqueda, carga adicional y portada usa una; mostrar fotos no cuenta. La misma búsqueda no se repite en un día.", "يحدّ Unsplash عدد الطلبات في الساعة: 50 للتطبيق الجديد. يستهلك كل بحث وتحميل إضافي وتعيين غلاف طلبًا واحدًا، ولا يُحسب عرض الصور. لا يُعاد إرسال البحث نفسه خلال يوم.", "Unsplash saatlik istek sayısını sınırlar: yeni bir uygulama için 50. Her arama, daha fazla yükleme ve kapak seçimi birer istek kullanır; fotoğrafları göstermek sayılmaz. Aynı arama bir gün içinde yeniden gönderilmez.", "Unsplash giới hạn số lượt yêu cầu mỗi giờ: 50 với ứng dụng mới. Mỗi lần tìm, tải thêm và đặt ảnh bìa dùng một lượt; hiển thị ảnh thì không. Cùng một tìm kiếm không gửi lại trong một ngày."]),
++    ("用于搜索封面图片，只保存在本机。", ["用於搜尋封面圖片，只儲存在本機。", "カバー写真の検索に使います。このコンピュータにのみ保存されます。", "커버 사진 검색에 사용하며 이 컴퓨터에만 저장됩니다.", "Pour chercher des photos de couverture. Conservée sur cet ordinateur.", "Para buscar fotos de portada. Se guarda solo en este ordenador.", "للبحث عن صور الغلاف. يُحفظ على هذا الكمبيوتر فقط.", "Kapak fotoğrafı aramak için. Yalnızca bu bilgisayarda saklanır.", "Dùng để tìm ảnh bìa. Chỉ lưu trên máy tính này."]),
++    ("新应用每小时 50 次。", ["新應用程式每小時 50 次。", "新しいアプリは1時間に50回です。", "새 앱은 시간당 50회입니다.", "50 par heure pour une nouvelle application.", "50 por hora para una aplicación nueva.", "50 في الساعة للتطبيق الجديد.", "Yeni bir uygulama için saatte 50.", "50 lượt mỗi giờ với ứng dụng mới."]),
 +];
 diff --git a/src/settings.rs b/src/settings.rs
 index d4b2574b79b08b0ead79a88fca6c7bf5deddc905..2162c50ba28fe1ee1c02d4df1ffac8dabb52e431 100644
@@ -942,7 +942,7 @@ index d4b2574b79b08b0ead79a88fca6c7bf5deddc905..2162c50ba28fe1ee1c02d4df1ffac8da
  mod own_server;
 diff --git a/src/settings/unsplash.rs b/src/settings/unsplash.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c55ac21bd2e0aa5c4251b9246945b792a796ff2
+index 0000000000000000000000000000000000000000..e919d39303800d064e92a9694bdd1c6871d7dafe
 --- /dev/null
 +++ b/src/settings/unsplash.rs
 @@ -0,0 +1,65 @@
@@ -1002,9 +1002,9 @@ index 0000000000000000000000000000000000000000..7c55ac21bd2e0aa5c4251b9246945b79
 +    pub(crate) fn unsplash_group(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
 +        let field = self.unsplash_field(window, cx);
 +        group("group-unsplash", Some("Unsplash"), vec![
-+            row("Access Key", desc(tr("填写后，选封面时可以搜索 Unsplash 的图片。在 Unsplash 新建一个应用，复制它的 Access Key，不需要 Application ID 和 Secret Key。只保存在这台电脑上。", "With it, you can search Unsplash’s photos for a cover. Make an app on Unsplash and copy its Access Key; the Application ID and Secret Key aren’t needed. Kept on this computer only.")),
++            row("Access Key", desc(tr("用于搜索封面图片，只保存在本机。", "For finding cover photos. Kept on this computer only.")),
 +                Field::new("unsplash-key").relative().children(crate::devtools::anchor_probe("unsplash-key")).sized(FieldSize::Sm).w(px(252.)).child(div().flex_1().min_w_0().child(field))).into_any_element(),
-+            row(tr("请求次数", "Requests"), desc(tr("Unsplash 限制每小时的请求次数，新应用是 50 次。每次搜索、加载更多和换上封面各用一次，显示图片不算。同样的搜索一天内不会重复请求。", "Unsplash limits requests per hour: 50 for a new app. Each search, Load more and cover set uses one; showing photos doesn’t. The same search isn’t sent again within a day.")),
++            row(tr("请求次数", "Requests"), desc(tr("新应用每小时 50 次。", "50 an hour for a new app.")),
 +                div().flex().gap(px(8.))
 +                    .child(Button::outline("unsplash-apps").sized(ButtonSize::Sm).label(tr("获取 Key", "Get a key")).on_click(|_, _, cx| { crate::urls::open(cx, client::APPS_PAGE); }))
 +                    .child(Button::outline("unsplash-check").relative().children(crate::devtools::anchor_probe("unsplash-check")).sized(ButtonSize::Sm).label(tr("检测连接", "Check connection")).on_click(cx.listener(|w, _, _, cx| w.check_unsplash(cx))))).into_any_element(),
