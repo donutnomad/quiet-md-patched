@@ -61,7 +61,7 @@ jobs:
           TAG: ${{ steps.pick.outputs.tag }}
         run: ./apply.sh "$TAG" "$RUNNER_TEMP/quiet"
 
-  # 检查放在 Linux 上，这里过了才开始打包。
+  # 检查和打包同时进行，两边都过了才发布。
   check:
     name: ${{ matrix.what }}
     needs: plan
@@ -98,7 +98,8 @@ jobs:
 
   package:
     name: 打包并自检（Apple 芯片）
-    needs: [plan, check]
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: macos-15
     timeout-minutes: 150
     env:
@@ -145,7 +146,7 @@ jobs:
   # 只有这一步能写仓库；上游的代码不在这里运行。
   publish:
     name: 发布到本仓库
-    needs: [plan, package]
+    needs: [plan, check, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -15,7 +15,7 @@
 
 ## 流程
 
-每天检查一次官方最新版（`.github/workflows/build.yml`）：试套补丁 → clippy 和单元测试 → 打包、自检 → 发布到 Releases。版本名是 `官方标签-p补丁哈希`，同一组合只打一次。任何一步失败都不发布，并开一个 issue。仓库 60 天没有动静时，GitHub 会停掉公开仓库的定时运行，到 Actions 页面重新启用即可。
+每天检查一次官方最新版（`.github/workflows/build.yml`）：试套补丁 → 同时跑测试（clippy、单元测试）和打包、自检 → 都通过才发布到 Releases。版本名是 `官方标签-p补丁哈希`，同一组合只打一次。任何一步失败都不发布，并开一个 issue。仓库 60 天没有动静时，GitHub 会停掉公开仓库的定时运行，到 Actions 页面重新启用即可。
 
 马上打包：`gh workflow run build.yml -R donutnomad/quiet-md-patched`，加 `-f tag=v0.2.19` 指定版本。
 
