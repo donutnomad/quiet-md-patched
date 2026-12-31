@@ -124,14 +124,12 @@ jobs:
         env:
           QUIET_NO_TELEMETRY: '1'
         run: scripts/self-test-macos.sh dist-release.*/quiet-md-*-unsigned.zip "$RUNNER_TEMP/self-test"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # 经缓存交给下一步：产物（artifact）的存储额度是整个账号共用的，满了就传不上去；缓存每个仓库单独有 10 GB。
+      - run: mkdir dmg && cp quiet/dist-release.*/quiet-md-*-unsigned.dmg quiet/dist-release.*/quiet-md-*-unsigned.dmg.sha256 dmg/
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: dmg
-          path: |
-            quiet/dist-release.*/quiet-md-*-unsigned.dmg
-            quiet/dist-release.*/quiet-md-*-unsigned.dmg.sha256
-          if-no-files-found: error
-          retention-days: 3
+          path: dmg
+          key: dmg-${{ github.run_id }}
 
   # 只有这一步能写仓库；上游的代码不在这里运行。
   publish:
@@ -141,16 +139,19 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.plan.outputs.tag }}
       NAME: ${{ needs.plan.outputs.name }}
     steps:
-      - run: |
-          gh run download "$GITHUB_RUN_ID" -n dmg -D dmg
-          find dmg -type f -name 'quiet-md-*' -exec mv {} . \;
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dmg
+          key: dmg-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - working-directory: dmg
+        run: |
           sha256sum -c quiet-md-*.sha256
           gh release create "$NAME" quiet-md-*.dmg quiet-md-*.sha256 --target "$GITHUB_SHA" --title "$NAME" \
             --notes "官方 [$TAG](https://github.com/s1dashu/quiet-md/releases/tag/$TAG) 加本仓库的补丁。Apple 芯片，未公证。"

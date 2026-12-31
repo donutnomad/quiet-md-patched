@@ -1,0 +1,1017 @@
+diff --git a/src/app.rs b/src/app.rs
+index 8181bd4b4245a63f3d995ec4968aa36fb5fd36a5..0144d73d0e0935c54d4b7723a5b1ce912b6d0dd0 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -2831,6 +2831,7 @@ impl Workspace {
+                 }
+             }
+             Ask::RemoveUnused(root, files) => self.confirm = Some(Confirm::RemoveUnused(root.clone(), files.clone())),
++            Ask::UnsplashSettings => self.open_settings(crate::settings::Page::Privacy, cx),
+             Ask::SetLocked { id, on } => self.set_locked(id, *on, window, cx),
+             Ask::WhenSaved { loaded, track, then } => self.when_saved(*loaded, track, then.clone(), window, cx),
+         }
+diff --git a/src/editor/cover.rs b/src/editor/cover.rs
+index 4cd5ebfa3d9ad91a96665d5e61412f0581bd7596..0b861a7fa53ed6cf5015b20cb5385b4c4084549a 100644
+--- a/src/editor/cover.rs
++++ b/src/editor/cover.rs
+@@ -25,6 +25,15 @@ const SERIES: [(&str, &str, usize); 4] = [("渐变", "gradient", 8), ("极光",
+ 
+ const PANEL_W: f32 = 540.;
+ 
++/// 选择图片's tabs.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum CoverTab {
++    Gallery,
++    Upload,
++    #[cfg(not(any(mobile, target_family = "wasm")))]
++    Unsplash,
++}
++
+ pub struct CoverUi {
+     /// Window bounds of the 文档图标 and of 编辑封面 (last frame).
+     pub icon_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+@@ -33,6 +42,8 @@ pub struct CoverUi {
+     geo: Cell<Option<(f32, f32, f32, f32)>>,
+     pub drag: Option<CoverDrag>,
+     gallery_scroll: ScrollHandle,
++    #[cfg(not(any(mobile, target_family = "wasm")))]
++    pub(super) unsplash: Option<super::unsplash::UnsplashUi>,
+     task: Option<Task<()>>,
+ }
+ 
+@@ -44,6 +55,8 @@ impl CoverUi {
+             geo: Cell::new(None),
+             drag: None,
+             gallery_scroll: ScrollHandle::new(),
++            #[cfg(not(any(mobile, target_family = "wasm")))]
++            unsplash: None,
+             task: None,
+         }
+     }
+@@ -156,7 +169,7 @@ impl Editor {
+ 
+     // ---- cover
+ 
+-    fn set_cover(&mut self, cover: Option<Cover>, cx: &mut Context<Self>) {
++    pub(super) fn set_cover(&mut self, cover: Option<Cover>, cx: &mut Context<Self>) {
+         self.cover_ui.drag = None;
+         if self.core.doc.cover == cover {
+             return;
+@@ -183,7 +196,7 @@ impl Editor {
+     }
+ 
+     fn add_cover(&mut self, cx: &mut Context<Self>) {
+-        self.open_cover_menu(Some(Menu::CoverPick { upload: false }), cx);
++        self.open_cover_menu(Some(Menu::CoverPick { tab: CoverTab::Gallery }), cx);
+     }
+ 
+     fn upload_cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+@@ -205,7 +218,7 @@ impl Editor {
+         .detach();
+     }
+ 
+-    fn open_cover_menu(&mut self, menu: Option<Menu>, cx: &mut Context<Self>) {
++    pub(super) fn open_cover_menu(&mut self, menu: Option<Menu>, cx: &mut Context<Self>) {
+         self.menu = menu;
+         self.menu_hovered = false;
+         cx.notify();
+@@ -283,7 +296,7 @@ impl Editor {
+                 .when(doc.icon.is_none() && !self.markdown, |d| {
+                     d.child(meta_entry("add-doc-icon", "smile-plus", crate::l10n::text("添加图标")).on_click(cx.listener(|e, _, window, cx| e.add_doc_icon(window, cx))))
+                 })
+-                .when(doc.cover.is_none() && !self.markdown, |d| d.child(meta_entry("add-doc-cover", "image", crate::l10n::text("添加封面")).relative()
++                .when(doc.cover.is_none() && !self.markdown, |d| d.child(meta_entry("add-doc-cover", "image", crate::l10n::text("添加封面")).relative().children(crate::devtools::anchor_probe("add-doc-cover"))
+                     .child({ let bounds = self.cover_ui.edit_bounds.clone(); canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().inset_0() })
+                     .on_click(cx.listener(|e, _, _, cx| e.add_cover(cx)))))
+                 .when(props && !self.has_props_panel(), |d| d.child(meta_entry("add-doc-props", "list", crate::l10n::text("添加属性")).on_click(cx.listener(|e, _, window, cx| e.add_prop(window, cx)))))
+@@ -363,6 +376,7 @@ impl Editor {
+                     .child(toolbar_button("cover-confirm", crate::l10n::text("确认"), true).on_click(cx.listener(|e, _, _, cx| e.finish_cover_drag(true, cx)))),
+                 None => d.child(
+                     toolbar_button("cover-edit", crate::l10n::text("编辑封面"), false)
++                        .children(crate::devtools::anchor_probe("cover-edit"))
+                         .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+                         .on_click(cx.listener(move |e, _, _, cx| e.open_cover_menu((!menu_open).then_some(Menu::CoverEdit), cx))),
+                 ),
+@@ -394,6 +408,7 @@ impl Editor {
+                 .bg(Theme::bg_overlay())
+                 .children(image)
+                 .children(tip)
++                .children(crate::devtools::anchor_probe("doc-cover"))
+                 .when(self.read_only, |d| d.child(div().absolute().inset_0()))
+                 .when(drag.is_some(), |d| d.cursor(if self.cover_grabbed() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand }))
+                 .on_mouse_down(
+@@ -409,6 +424,13 @@ impl Editor {
+                     }),
+                 )
+                 .when(!self.read_only, |d| d.child(toolbar))
++                .map(|d| {
++                    #[cfg(not(any(mobile, target_family = "wasm")))]
++                    let d = d.children(self.cover_credit(&c.src).filter(|_| drag.is_none()).map(|el| {
++                        el.absolute().bottom(px(8.)).left(px(self.layout.ml)).opacity(0.).group_hover("doc-cover", |s| s.opacity(1.))
++                    }));
++                    d
++                })
+                 .into_any_element(),
+         )
+     }
+@@ -434,7 +456,7 @@ impl Editor {
+         let el = Popover::new("cover-menu")
+             .menu().w(px(crate::design::menu_w::SM))
+             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+-            .child(item("cover-pick", "image", crate::l10n::text("选择图片")).on_click(cx.listener(|e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick { upload: false }), cx))))
++            .child(item("cover-pick", "image", crate::l10n::text("选择图片")).on_click(cx.listener(|e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick { tab: CoverTab::Gallery }), cx))))
+             .when(loaded, |d| d.child(item("cover-move", "move", crate::l10n::text("调整图片位置")).on_click(cx.listener(|e, _, _, cx| e.start_cover_drag(cx)))))
+             .child(item("cover-remove", "trash-2", crate::l10n::text("移除封面")).on_click(cx.listener(|e, _, _, cx| {
+                 e.menu = None;
+@@ -443,12 +465,13 @@ impl Editor {
+         self.cover_popover_at(el)
+     }
+ 
+-    /// 选择图片: 官方图库 / 本地上传, with 随机 and 移除 on the right.
+-    pub(super) fn cover_panel(&self, upload: bool, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
++    /// 选择图片: 官方图库 / 本地上传 / Unsplash, with 随机 and 移除 on the right.
++    pub(super) fn cover_panel(&self, shown: CoverTab, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+         let a = self.cover_ui.edit_bounds.get()?;
+         let h = (f32::from(window.viewport_size().height - a.bottom()) - 17.).clamp(120., 520.);
+         // Tabs: the chosen one semibold in the accent over a 2pt accent bar.
+-        let tab = |id: &'static str, label: &'static str, on: bool, to_upload: bool| {
++        let tab = |id: &'static str, label: &'static str, to: CoverTab| {
++            let on = to == shown;
+             div()
+                 .id(id)
+                 .relative()
+@@ -464,7 +487,13 @@ impl Editor {
+                 })
+                 .when(!on, |d| d.text_color(Theme::text_caption()).hover(|s| s.text_color(Theme::text())))
+                 .child(label)
+-                .on_click(cx.listener(move |e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick { upload: to_upload }), cx)))
++                .children(crate::devtools::anchor_probe(id))
++                .on_click(cx.listener(move |e, _, window, cx| match to {
++                    #[cfg(not(any(mobile, target_family = "wasm")))]
++                    CoverTab::Unsplash => e.open_unsplash(window, cx),
++                    // (the keys don't stay in a search box that has gone)
++                    _ => { window.focus(&e.focus, cx); e.open_cover_menu(Some(Menu::CoverPick { tab: to }), cx) }
++                }))
+         };
+         let action = |id: &'static str| Button::ghost(id).text_color(color::muted_foreground());
+         let header = div()
+@@ -477,14 +506,18 @@ impl Editor {
+             .border_color(Theme::line_divider())
+             .text_size(px(13.))
+             .text_color(Theme::text())
+-            .child(div().h_full().flex().child(tab("cover-tab-gallery", crate::l10n::text("官方图库"), !upload, false)).child(tab("cover-tab-upload", crate::l10n::text("本地上传"), upload, true)))
++            .child(div().h_full().flex().child(tab("cover-tab-gallery", crate::l10n::text("官方图库"), CoverTab::Gallery)).child(tab("cover-tab-upload", crate::l10n::text("本地上传"), CoverTab::Upload)).map(|d| {
++                #[cfg(not(any(mobile, target_family = "wasm")))]
++                let d = d.child(tab("cover-tab-unsplash", "Unsplash", CoverTab::Unsplash));
++                d
++            }))
+             .child(
+                 div()
+                     .h_full()
+                     .flex()
+                     .items_center()
+                     .text_color(Theme::text_caption())
+-                    .when(!upload, |d| {
++                    .when(shown == CoverTab::Gallery, |d| {
+                         d.child(
+                             action("cover-random")
+                                 .child(icon("shuffle", 16., color::muted_foreground()))
+@@ -498,7 +531,13 @@ impl Editor {
+                         e.set_cover(None, cx);
+                     }))),
+             );
+-        let body = if upload {
++        #[cfg(not(any(mobile, target_family = "wasm")))]
++        let unsplash = (shown == CoverTab::Unsplash).then(|| self.unsplash_body(cx));
++        #[cfg(any(mobile, target_family = "wasm"))]
++        let unsplash: Option<AnyElement> = None;
++        let body = if let Some(el) = unsplash {
++            el
++        } else if shown == CoverTab::Upload {
+             div()
+                 .flex_1()
+                 .flex()
+diff --git a/src/editor/mod.rs b/src/editor/mod.rs
+index 268c13c270f842f1e005071d3789959324bb269e..7b6336a6d030e0c637a13b8fc1f680ed1527bb50 100644
+--- a/src/editor/mod.rs
++++ b/src/editor/mod.rs
+@@ -43,6 +43,8 @@ pub(crate) use code::look as code_look;
+ mod place;
+ #[cfg(not(any(mobile, target_family = "wasm")))]
+ pub(crate) mod picgo;
++#[cfg(not(any(mobile, target_family = "wasm")))]
++pub(crate) mod unsplash;
+ mod proof;
+ pub(crate) mod props;
+ mod reading;
+diff --git a/src/editor/overlays.rs b/src/editor/overlays.rs
+index d5f7e4ea3cfe5f302de5bf857554a9279058d5e9..bdd681b36b6add942deea74a589ea6078aacec6d 100644
+--- a/src/editor/overlays.rs
++++ b/src/editor/overlays.rs
+@@ -430,7 +430,7 @@ impl Editor {
+             Some(Menu::Prop { key }) => self.prop_menu(&key, cx),
+             Some(Menu::PropDate { key, month }) => self.prop_date_menu(&key, month, cx),
+             Some(Menu::Info) => self.info_menu(cx),
+-            Some(Menu::CoverPick { upload }) => self.cover_panel(upload, window, cx),
++            Some(Menu::CoverPick { tab }) => self.cover_panel(tab, window, cx),
+             Some(Menu::Button { block, offset }) => self.button_panel(block, offset, window, cx),
+             Some(Menu::Reminder { block, offset }) => self.reminder_popover(block, offset, window, cx),
+             _ => None,
+diff --git a/src/editor/unsplash/client.rs b/src/editor/unsplash/client.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ce921905427033c851eaf1e252f2ee21d8a53a5
+--- /dev/null
++++ b/src/editor/unsplash/client.rs
+@@ -0,0 +1,363 @@
++//! Unsplash's API, as the cover panel uses it. An access key has 50 requests an hour until Unsplash
++//! approves its app (then 1000), and only what goes to `api.unsplash.com` counts, not the pictures: a
++//! list is kept a day and stands in, however old, while a new one can't be had; thumbnails are kept too.
++//! Unsplash's guidelines: a photo put to use is reported (`used`), its photographer named with a link
++//! (`Photo::profile`, and on the cover by the file's name, `credit`).
++use crate::l10n::tr;
++use fdl_core::remote::{Response, UreqHttp};
++use fdl_core::vfs::{self, PathExt};
++use serde::{Deserialize, Serialize};
++use std::path::{Path, PathBuf};
++use std::sync::{Mutex, OnceLock};
++use std::time::Duration;
++use url::Url;
++
++const API: &str = "https://api.unsplash.com";
++/// Where pictures come from; a Unsplash+ one (plus.unsplash.com) is watermarked and left out.
++const PICTURES: &str = "https://images.unsplash.com/";
++/// The most a page may ask for.
++const PER_PAGE: usize = 30;
++const FRESH: u64 = 24 * 3600;
++/// What was kept and not renewed since goes.
++const KEPT: u64 = 30 * 24 * 3600;
++/// Links to Unsplash say where they come from, as its guidelines ask.
++const REFERRAL: &str = "utm_source=quiet&utm_medium=referral";
++/// Where an access key is made.
++pub(crate) const APPS_PAGE: &str = "https://unsplash.com/oauth/applications";
++pub(super) const HOME: &str = "https://unsplash.com/?utm_source=quiet&utm_medium=referral";
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub(crate) struct Photo {
++    pub id: String,
++    /// The photographer: the name shown, and the account's.
++    pub author: String,
++    pub user: String,
++    /// The picture's own colour, under it until it comes.
++    pub color: Option<u32>,
++    small: String,
++    raw: String,
++    /// What to ask when it is put to use.
++    used: String,
++}
++
++impl Photo {
++    fn read(v: &serde_json::Value, pictures: &str) -> Option<Photo> {
++        let s = |p: &str| v.pointer(p).and_then(|v| v.as_str()).unwrap_or_default().to_string();
++        let side = |k: &str| v[k].as_f64().unwrap_or(0.);
++        let p = Photo {
++            id: s("/id"), author: s("/user/name"), user: s("/user/username"), color: s("/color").strip_prefix('#').and_then(|c| u32::from_str_radix(c, 16).ok()),
++            small: s("/urls/small"), raw: s("/urls/raw"), used: s("/links/download_location"),
++        };
++        // a cover is a wide strip: an upright photo shows next to nothing of itself in it
++        (!p.id.is_empty() && p.small.starts_with(pictures) && p.raw.starts_with(pictures) && side("width") >= side("height") * 1.2).then_some(p)
++    }
++
++    pub(super) fn profile(&self) -> String { profile(&self.user) }
++
++    /// The cover's file is named after its photographer, which `credit` reads back: the name goes
++    /// wherever the file does, and the document needs no field an older Quiet wouldn't know.
++    pub(super) fn file_name(&self) -> String {
++        // `store_image_in` keeps 80 characters
++        let room = 80usize.saturating_sub(self.user.chars().count() + " (@)".len() + BY.len());
++        let author: String = self.author.chars().filter(|c| !c.is_control()).take(room).collect();
++        format!("{} (@{}){BY}", author.trim(), self.user)
++    }
++}
++
++const BY: &str = " on Unsplash";
++pub(super) fn profile(user: &str) -> String { format!("https://unsplash.com/@{user}?{REFERRAL}") }
++
++/// The photographer (name, account) of a cover taken from Unsplash, by its file's name (`Photo::file_name`).
++pub(crate) fn credit(src: &str) -> Option<(String, String)> {
++    let (who, user) = Path::new(src).file_stem()?.to_str()?.strip_suffix(BY)?.strip_suffix(')')?.rsplit_once(" (@")?;
++    let (id, who) = who.split_once('-')?;
++    (id.len() == 8 && !who.is_empty() && !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
++        .then(|| (who.to_string(), user.to_string()))
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++pub(crate) struct Listed { pub photos: Vec<Photo>, pub more: bool }
++
++#[derive(Serialize, Deserialize)]
++struct Kept { at: u64, list: Listed }
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) enum Fail { Key, Limit, Offline, Status(u16), Picture }
++
++impl Fail {
++    pub(crate) fn message(self) -> String {
++        match self {
++            Fail::Key => tr("Unsplash 不认这个 Access Key，请到设置里检查", "Unsplash doesn’t accept this access key. Check it in Settings.").into(),
++            Fail::Limit => tr("这一小时的 Unsplash 请求次数用完了，请稍后再试", "This hour’s Unsplash requests are used up. Try again later.").into(),
++            Fail::Offline => tr("连接不上 Unsplash，请检查网络", "Can’t reach Unsplash. Check your connection.").into(),
++            Fail::Status(n) => format!("{} ({n})", tr("Unsplash 没有正常返回，请稍后再试", "Unsplash didn’t answer properly. Try again later.")),
++            Fail::Picture => tr("图片下载失败，请重试", "The picture didn’t download. Try again.").into(),
++        }
++    }
++}
++
++// ---- the access key: a file of its own beside the preferences, readable by its owner only
++
++static KEY: Mutex<Option<String>> = Mutex::new(None);
++fn key_file() -> PathBuf { fdl_core::app_settings::settings_dir().join("unsplash.json") }
++
++/// The access key set in Settings; empty: none.
++pub(crate) fn key() -> String {
++    KEY.lock().unwrap().get_or_insert_with(|| {
++        let v = vfs::read(key_file()).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).unwrap_or_default();
++        v["access_key"].as_str().unwrap_or_default().to_string()
++    }).clone()
++}
++
++pub(crate) fn set_key(key: &str) -> std::io::Result<()> {
++    let key: String = key.chars().filter(char::is_ascii_graphic).collect();
++    let file = key_file();
++    if key.is_empty() { if file.fs_exists() { vfs::remove_file(&file)? } } else { write_private(&file, serde_json::json!({ "access_key": key }).to_string().as_bytes())? }
++    *KEY.lock().unwrap() = Some(key);
++    Ok(())
++}
++
++fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
++    use std::io::Write;
++    let tmp = file.with_extension("json.tmp");
++    let _ = vfs::remove_file(&tmp);
++    let mut o = std::fs::OpenOptions::new();
++    o.write(true).create_new(true);
++    #[cfg(unix)]
++    { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
++    o.open(&tmp)?.write_all(bytes)?;
++    vfs::rename(&tmp, file)
++}
++
++// ---- requests
++
++/// Where it asks and what it keeps where: the app's (`app`), or a test's own.
++pub(crate) struct Client { api: String, pictures: String, dir: PathBuf, http: UreqHttp, left: Mutex<Option<(u32, u32)>> }
++
++/// The app's client. `QUIET_MD_UNSPLASH_URL`: a server standing in for Unsplash, for UI scripts.
++pub(crate) fn app() -> &'static Client {
++    static APP: OnceLock<Client> = OnceLock::new();
++    APP.get_or_init(|| {
++        // a scripted run's stay with its own library
++        let dir = if std::env::var_os("QUIET_MD_HOME").is_some() { fdl_core::app_settings::settings_dir() }
++            else { fdl_core::app_dirs::cache().unwrap_or_else(vfs::temp_dir).join("quiet.md") }.join("unsplash");
++        let stand_in = if cfg!(feature = "devtools") { std::env::var("QUIET_MD_UNSPLASH_URL").ok().filter(|u| !u.is_empty()) } else { None };
++        let c = match stand_in { Some(u) => Client::at(&u, dir), None => Client { api: API.into(), pictures: PICTURES.into(), dir, http: UreqHttp::new(None), left: Mutex::new(None) } };
++        c.tidy();
++        c
++    })
++}
++
++fn now() -> u64 { web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
++
++impl Client {
++    fn at(server: &str, dir: PathBuf) -> Client { Client { api: server.into(), pictures: format!("{server}/"), dir, http: UreqHttp::local(), left: Mutex::new(None) } }
++
++    /// Requests left this hour and the hour's allowance, as the last answer said.
++    pub(crate) fn left(&self) -> Option<(u32, u32)> { *self.left.lock().unwrap() }
++
++    /// Page `page` (from 1) of the photos matching `query`, Unsplash's own choice when empty: the one kept
++    /// if it is of today, unless `anew`. When Unsplash can't be asked, one kept from before.
++    pub(crate) fn list(&self, key: &str, query: &str, page: usize, anew: bool) -> Result<Listed, Fail> {
++        let query = query.trim();
++        let file = self.dir.join("lists").join(super::super::image::remote_name(&format!("{}\n{page}", query.to_lowercase())));
++        let kept = if anew { None } else { vfs::read(&file).ok().and_then(|b| serde_json::from_slice::<Kept>(&b).ok()) };
++        if let Some(k) = &kept && now().abs_diff(k.at) < FRESH { return Ok(k.list.clone()) }
++        match self.ask_list(key, query, page) {
++            Ok(list) => {
++                let _ = vfs::create_dir_all(self.dir.join("lists"));
++                if let Ok(b) = serde_json::to_vec(&Kept { at: now(), list: list.clone() }) { let _ = vfs::write(&file, b); }
++                Ok(list)
++            }
++            Err(f) => kept.filter(|_| f != Fail::Key).map(|k| k.list).ok_or(f),
++        }
++    }
++
++    fn ask_list(&self, key: &str, query: &str, page: usize) -> Result<Listed, Fail> {
++        let mut url = Url::parse(&format!("{}{}", self.api, if query.is_empty() { "/photos" } else { "/search/photos" })).map_err(|_| Fail::Offline)?;
++        url.query_pairs_mut().append_pair("page", &page.to_string()).append_pair("per_page", &PER_PAGE.to_string());
++        if !query.is_empty() { url.query_pairs_mut().append_pair("query", query).append_pair("orientation", "landscape").append_pair("content_filter", "high"); }
++        let r = self.ask(key, url.as_str())?;
++        let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|_| Fail::Status(r.status))?;
++        let all = if query.is_empty() { v.as_array() } else { v["results"].as_array() }.ok_or(Fail::Status(r.status))?;
++        let more = v["total_pages"].as_u64().map_or(all.len() == PER_PAGE, |n| (page as u64) < n);
++        Ok(Listed { photos: all.iter().filter_map(|v| Photo::read(v, &self.pictures)).collect(), more })
++    }
++
++    /// One request of the hour's.
++    fn ask(&self, key: &str, url: &str) -> Result<Response, Fail> {
++        if key.is_empty() { return Err(Fail::Key) }
++        let headers = vec![("Authorization".to_string(), format!("Client-ID {key}")), ("Accept-Version".into(), "v1".into())];
++        let r = self.http.get_before(url, headers, web_time::Instant::now() + Duration::from_secs(20)).map_err(|_| Fail::Offline)?;
++        let n = |h: &str| r.header(h).and_then(|v| v.trim().parse::<u32>().ok());
++        let left = n("X-Ratelimit-Remaining").zip(n("X-Ratelimit-Limit"));
++        if left.is_some() { *self.left.lock().unwrap() = left; }
++        match r.status {
++            200..=299 => Ok(r),
++            401 => Err(Fail::Key),
++            429 => Err(Fail::Limit),
++            403 if left.is_some_and(|l| l.0 == 0) || String::from_utf8_lossy(&r.body).to_lowercase().contains("rate limit") => Err(Fail::Limit),
++            s => Err(Fail::Status(s)),
++        }
++    }
++
++    /// A picture's bytes; these requests don't count.
++    fn picture(&self, url: &str, within: u64) -> Result<Vec<u8>, Fail> {
++        let r = self.http.get_before(url, vec![("Accept".into(), "image/jpeg,image/png,image/webp".into())], web_time::Instant::now() + Duration::from_secs(within)).map_err(|_| Fail::Offline)?;
++        let reads = image::ImageReader::new(std::io::Cursor::new(&r.body)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).is_some();
++        if (200..300).contains(&r.status) && reads { Ok(r.body) } else { Err(Fail::Picture) }
++    }
++
++    /// The photo's thumbnail, downloaded unless it is kept.
++    pub(super) fn thumb(&self, p: &Photo) -> Option<PathBuf> {
++        let dir = self.dir.join("thumbs");
++        let file = dir.join(super::super::image::remote_name(&p.id));
++        if file.fs_is_file() { return Some(file) }
++        let bytes = self.picture(&p.small, 30).ok()?;
++        vfs::create_dir_all(&dir).ok()?;
++        let tmp = file.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
++        if vfs::write(&tmp, bytes).and_then(|_| vfs::rename(&tmp, &file)).is_err() { let _ = vfs::remove_file(&tmp); return None }
++        Some(file)
++    }
++
++    /// The photo for a cover: a JPEG at most 2400 wide, enough for a wide window on a Retina screen.
++    pub(super) fn cover(&self, p: &Photo) -> Result<Vec<u8>, Fail> {
++        // (what the URL has already is kept: Unsplash counts views by its `ixid`)
++        let mut url = Url::parse(&p.raw).map_err(|_| Fail::Picture)?;
++        url.query_pairs_mut().append_pair("w", "2400").append_pair("fit", "max").append_pair("q", "80").append_pair("fm", "jpg");
++        self.picture(url.as_str(), 90)
++    }
++
++    /// Tells Unsplash the photo was put to use, as its guidelines ask. The key goes to its API only.
++    pub(super) fn used(&self, key: &str, p: &Photo) {
++        if p.used.starts_with(&format!("{}/", self.api)) && let Err(f) = self.ask(key, &p.used) { log::info!("unsplash: a use not reported: {f:?}"); }
++    }
++
++    fn tidy(&self) {
++        for dir in ["lists", "thumbs"] {
++            for f in vfs::read_dir(self.dir.join(dir)).into_iter().flatten().flatten() {
++                if f.metadata().is_ok_and(|m| m.is_file() && now().saturating_sub(vfs::modified_secs(&m)) > KEPT) { let _ = vfs::remove_file(f.path()); }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::{Read, Write};
++
++    fn png() -> Vec<u8> {
++        let mut b = std::io::Cursor::new(Vec::new());
++        image::RgbImage::new(40, 20).write_to(&mut b, image::ImageFormat::Png).unwrap();
++        b.into_inner()
++    }
++
++    /// Answers each request with what `f` says of its head (status, headers, body); the heads it saw.
++    fn server(f: impl Fn(&str, usize) -> (u16, String, Vec<u8>) + Send + 'static) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let (url, seen) = (format!("http://{}", l.local_addr().unwrap()), std::sync::Arc::new(Mutex::new(vec![])));
++        let log = seen.clone();
++        std::thread::spawn(move || for s in l.incoming() {
++            let mut s = s.unwrap();
++            let (mut head, mut b) = (vec![], [0u8; 1]);
++            while !head.ends_with(b"\r\n\r\n") { if s.read(&mut b).unwrap_or(0) == 0 { break } head.push(b[0]) }
++            let head = String::from_utf8_lossy(&head).to_string();
++            let n = { let mut l = log.lock().unwrap(); l.push(head.clone()); l.len() };
++            let (status, more, body) = f(&head, n);
++            let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n{more}\r\n", body.len());
++            let _ = s.write_all(&body);
++        });
++        (url, seen)
++    }
++
++    fn photo(server: &str, id: &str, w: u32, h: u32) -> serde_json::Value {
++        serde_json::json!({ "id": id, "width": w, "height": h, "color": "#26400c", "user": { "name": "Jane Doe", "username": "jane_doe" },
++            "urls": { "small": format!("{server}/{id}?ixid=abc&w=400"), "raw": format!("{server}/{id}?ixid=abc") },
++            "links": { "download_location": format!("{server}/photos/{id}/download?ixid=abc") } })
++    }
++
++    #[test]
++    fn a_list_is_asked_for_once_a_day_and_stands_in_when_the_limit_is_reached() {
++        let dir = vfs::TestDir::new("qmd-unsplash");
++        let (url, seen) = server(|head, n| {
++            let at = format!("http://{}", head.lines().find_map(|l| l.to_lowercase().strip_prefix("host: ").map(str::to_string)).unwrap());
++            if n > 1 { return (403, "X-Ratelimit-Limit: 50\r\nX-Ratelimit-Remaining: 0\r\n".into(), b"Rate Limit Exceeded".to_vec()) }
++            let body = serde_json::json!({ "total_pages": 2, "results": [photo(&at, "wide", 300, 200), photo(&at, "tall", 200, 300), photo("https://plus.unsplash.com", "plus", 300, 200)] });
++            (200, "X-Ratelimit-Limit: 50\r\nX-Ratelimit-Remaining: 49\r\n".into(), body.to_string().into_bytes())
++        });
++        let c = Client::at(&url, dir.path().to_path_buf());
++        let first = c.list("k3y", "Blue Sea", 1, false).unwrap();
++        // neither the upright one nor Unsplash+'s
++        assert_eq!(first.photos.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["wide"]);
++        assert!(first.more);
++        assert_eq!(c.left(), Some((49, 50)));
++        // the same words again, however they are written: nothing asked
++        assert_eq!(c.list("k3y", " blue sea ", 1, false).unwrap(), first);
++        let head = seen.lock().unwrap()[0].clone();
++        assert_eq!(seen.lock().unwrap().len(), 1);
++        assert!(head.starts_with("GET /search/photos?page=1&per_page=30&query=Blue+Sea&orientation=landscape"), "{head}");
++        assert!(head.to_lowercase().contains("authorization: client-id k3y"), "{head}");
++        // two days on, the hour's requests used up: the old list, and an error where there is none
++        let file = vfs::read_dir(dir.path().join("lists")).unwrap().next().unwrap().unwrap().path();
++        vfs::write(&file, serde_json::to_vec(&Kept { at: now() - 2 * FRESH, list: first.clone() }).unwrap()).unwrap();
++        assert_eq!(c.list("k3y", "blue sea", 1, false).unwrap(), first);
++        assert_eq!(seen.lock().unwrap().len(), 2);
++        assert_eq!(c.list("k3y", "forest", 1, false), Err(Fail::Limit));
++        assert_eq!(c.left(), Some((0, 50)));
++    }
++
++    #[test]
++    fn a_refused_key_and_no_connection_say_so() {
++        let dir = vfs::TestDir::new("qmd-unsplash");
++        let (url, seen) = server(|_, _| (401, String::new(), b"{\"errors\":[\"OAuth error\"]}".to_vec()));
++        let c = Client::at(&url, dir.path().to_path_buf());
++        assert_eq!(c.list("bad", "", 1, false), Err(Fail::Key));
++        assert_eq!(c.list("", "", 1, false), Err(Fail::Key));
++        assert_eq!(seen.lock().unwrap().len(), 1);
++        assert_eq!(Client::at("http://127.0.0.1:1", dir.path().to_path_buf()).list("k", "", 1, false), Err(Fail::Offline));
++    }
++
++    #[test]
++    fn a_thumbnail_is_kept_and_a_cover_keeps_the_links_ixid() {
++        let dir = vfs::TestDir::new("qmd-unsplash");
++        let (url, seen) = server(|head, _| (200, String::new(), if head.starts_with("GET /broken") { b"<html>".to_vec() } else { png() }));
++        let c = Client::at(&url, dir.path().to_path_buf());
++        let p = Photo::read(&photo(&url, "a", 300, 200), &c.pictures).unwrap();
++        let file = c.thumb(&p).unwrap();
++        assert_eq!(c.thumb(&p), Some(file.clone()));
++        assert_eq!(seen.lock().unwrap().len(), 1);
++        // the key is no business of the picture server's
++        assert!(!seen.lock().unwrap()[0].to_lowercase().contains("authorization"));
++        assert_eq!(c.cover(&p).unwrap(), png());
++        assert!(seen.lock().unwrap()[1].starts_with("GET /a?ixid=abc&w=2400&fit=max&q=80&fm=jpg "), "{:?}", seen.lock().unwrap());
++        let broken = Photo::read(&photo(&url, "broken", 300, 200), &c.pictures).unwrap();
++        assert_eq!((c.thumb(&broken), c.cover(&broken)), (None, Err(Fail::Picture)));
++        // a use is told to the API it came from only
++        c.used("k3y", &p);
++        assert!(seen.lock().unwrap().last().unwrap().starts_with("GET /photos/a/download?ixid=abc "));
++        let n = seen.lock().unwrap().len();
++        c.used("k3y", &Photo { used: format!("{url}.example.com/photos/a/download"), ..p });
++        assert_eq!(seen.lock().unwrap().len(), n);
++        // what is a month old goes
++        vfs::set_modified(&file, now() - KEPT - 60).unwrap();
++        c.tidy();
++        assert!(!file.fs_exists());
++    }
++
++    #[test]
++    fn a_covers_file_names_its_photographer() {
++        let dir = vfs::TestDir::new("qmd-unsplash");
++        let by = |author: &str, user: &str| {
++            let mut p = Photo::read(&photo(PICTURES.trim_end_matches('/'), "a", 300, 200), PICTURES).unwrap();
++            (p.author, p.user) = (author.into(), user.into());
++            let file = crate::pictures::store_image_in(dir.path(), &png(), "png", Some(&p.file_name())).unwrap();
++            credit(&file.to_string_lossy())
++        };
++        let same = |a: &str, u: &str| Some((a.to_string(), u.to_string()));
++        assert_eq!(by("Jane Doe", "jane_doe"), same("Jane Doe", "jane_doe"));
++        assert_eq!(by("张三-李四 (@home)", "zhang3"), same("张三-李四 (@home)", "zhang3"));
++        assert_eq!(by(&"长".repeat(90), "someone"), Some(("长".repeat(80 - 7 - 4 - BY.len()), "someone".into())));
++        for other in ["/a/1a2b3c4d-Beach.jpg", "/a/6f9b1c1e-8a51-4a0e-9a53-0f6a5f1f6a11.jpg", "/a/On Unsplash.jpg", "/a/1a2b3c4d-Me (@a b) on Unsplash.jpg"] { assert_eq!(credit(other), None, "{other}"); }
++    }
++}
+diff --git a/src/editor/unsplash/mod.rs b/src/editor/unsplash/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae278c01851bfd57beaa3e7cb966deb62ded5a79
+--- /dev/null
++++ b/src/editor/unsplash/mod.rs
+@@ -0,0 +1,225 @@
++//! 选择图片 › Unsplash: photos searched for, or Unsplash's own choice, one of them taken as the cover.
++//! A search goes out on Enter, not at each letter, and more photos on a press: requests are few an hour
++//! (`client`). The photo is copied beside the document like any cover; its photographer is named under
++//! it here and on the cover itself (`cover_credit`).
++pub(crate) mod client;
++
++use super::cover::CoverTab;
++use super::view::{Editor, Menu};
++use crate::design::{Button, ButtonSize, Field, FieldSize, Pointer, Spinner, color};
++use crate::editor_theme::{self as theme, Theme};
++use crate::editor_ui::icon;
++use crate::input::{TextField, TextFieldEvent};
++use crate::l10n::tr;
++use crate::model::Cover;
++use client::{Fail, Listed, Photo};
++use gpui::{prelude::FluentBuilder, *};
++use std::collections::{HashMap, HashSet, VecDeque};
++use std::path::PathBuf;
++
++/// Thumbnails downloaded side by side.
++const AT_ONCE: usize = 6;
++
++/// The tab as it was left: opened again, it shows the same photos.
++pub(super) struct UnsplashUi {
++    field: Entity<TextField>,
++    _sub: Subscription,
++    /// The words `list` is of, and how many pages of it there are.
++    query: String,
++    pages: usize,
++    list: Listed,
++    failed: Option<Fail>,
++    /// The list being asked for.
++    asking: Option<Task<()>>,
++    /// The photo being made the cover.
++    taking: Option<(String, Task<()>)>,
++    thumbs: HashMap<String, PathBuf>,
++    waiting: VecDeque<Photo>,
++    fetching: usize,
++    scroll: ScrollHandle,
++}
++
++impl Editor {
++    /// The Unsplash tab, the keyboard in its search box; what it shows first is asked for once.
++    pub(super) fn open_unsplash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.open_cover_menu(Some(Menu::CoverPick { tab: CoverTab::Unsplash }), cx);
++        if client::key().is_empty() { return }
++        if self.cover_ui.unsplash.is_none() {
++            let field = cx.new(|cx| { let mut f = TextField::new(tr("用英文关键词搜索，按回车", "Search photos, then press Return"), cx); (f.size, f.line_height) = (13., 20.); f });
++            let _sub = cx.subscribe_in(&field, window, |e: &mut Editor, f, ev: &TextFieldEvent, window, cx| match ev {
++                TextFieldEvent::Submit => { let q = f.read(cx).text.trim().to_string(); e.list_unsplash(q, false, cx) }
++                TextFieldEvent::Cancel => e.close_menu_focus(window, cx),
++                _ => {}
++            });
++            self.cover_ui.unsplash = Some(UnsplashUi { field, _sub, query: String::new(), pages: 0, list: Listed::default(), failed: None, asking: None, taking: None, thumbs: HashMap::new(), waiting: VecDeque::new(), fetching: 0, scroll: ScrollHandle::new() });
++        }
++        let Some(ui) = &self.cover_ui.unsplash else { return };
++        let (fh, query) = (ui.field.read(cx).focus_handle(cx), ui.query.clone());
++        window.focus(&fh, cx);
++        if ui.pages == 0 && ui.asking.is_none() { self.list_unsplash(query, false, cx) }
++    }
++
++    /// The photos of `query` from the first page, or (`more`) the page after those there are.
++    fn list_unsplash(&mut self, query: String, more: bool, cx: &mut Context<Self>) {
++        let Some(ui) = &mut self.cover_ui.unsplash else { return };
++        if more && ui.asking.is_some() { return }
++        if !more {
++            (ui.pages, ui.list) = (0, Listed::default());
++            ui.waiting.clear();
++            ui.scroll.set_offset(Point::default());
++        }
++        (ui.failed, ui.query) = (None, query.clone());
++        let (key, page) = (client::key(), ui.pages + 1);
++        ui.asking = Some(cx.spawn(async move |this, cx| {
++            let got = cx.background_spawn(async move { client::app().list(&key, &query, page, false) }).await;
++            let _ = this.update(cx, |e, cx| {
++                let Some(ui) = &mut e.cover_ui.unsplash else { return };
++                ui.asking = None;
++                match got {
++                    Ok(list) => {
++                        // (a page moves on while it is read: a photo may come twice)
++                        let there: HashSet<String> = ui.list.photos.iter().map(|p| p.id.clone()).collect();
++                        let new: Vec<Photo> = list.photos.into_iter().filter(|p| !there.contains(&p.id)).collect();
++                        ui.waiting.extend(new.iter().filter(|p| !ui.thumbs.contains_key(&p.id)).cloned());
++                        ui.list.photos.extend(new);
++                        (ui.list.more, ui.pages) = (list.more, page);
++                    }
++                    Err(f) => ui.failed = Some(f),
++                }
++                e.next_thumbs(cx);
++                cx.notify();
++            });
++        }));
++        cx.notify();
++    }
++
++    fn next_thumbs(&mut self, cx: &mut Context<Self>) {
++        let Some(ui) = &mut self.cover_ui.unsplash else { return };
++        while ui.fetching < AT_ONCE && let Some(p) = ui.waiting.pop_front() {
++            ui.fetching += 1;
++            cx.spawn(async move |this, cx| {
++                let id = p.id.clone();
++                let got = cx.background_spawn(async move { client::app().thumb(&p) }).await;
++                let _ = this.update(cx, |e, cx| {
++                    let Some(ui) = &mut e.cover_ui.unsplash else { return };
++                    ui.fetching -= 1;
++                    if let Some(f) = got { ui.thumbs.insert(id, f); }
++                    e.next_thumbs(cx);
++                    cx.notify();
++                });
++            }).detach();
++        }
++    }
++
++    /// The photo downloaded, copied beside the document and set as its cover; Unsplash is then told.
++    fn take_unsplash(&mut self, p: Photo, cx: &mut Context<Self>) {
++        let Some(ui) = &mut self.cover_ui.unsplash else { return };
++        let id = p.id.clone();
++        let task = cx.spawn(async move |this, cx| {
++            let photo = p.clone();
++            let got = cx.background_spawn(async move { client::app().cover(&photo) }).await;
++            let _ = this.update(cx, |e, cx| {
++                if let Some(ui) = &mut e.cover_ui.unsplash { ui.taking = None; }
++                cx.notify();
++                if e.read_only { return }
++                let stored = got.map_err(Fail::message).and_then(|b| crate::pictures::store_image_in(&e.files_dir(cx), &b, "jpg", Some(&p.file_name())).map_err(str::to_string));
++                match stored {
++                    Ok(f) => {
++                        e.set_cover(Some(Cover { src: f.to_string_lossy().to_string(), x: 0., y: 0. }), cx);
++                        let key = client::key();
++                        cx.background_spawn(async move { client::app().used(&key, &p) }).detach();
++                    }
++                    Err(msg) => e.toast(&msg, cx),
++                }
++            });
++        });
++        ui.taking = Some((id, task));
++        cx.notify();
++    }
++
++    // ---- the tab
++
++    pub(super) fn unsplash_body(&self, cx: &mut Context<Self>) -> AnyElement {
++        let note = |text: String| div().px(px(32.)).text_center().text_size(px(12.)).line_height(px(20.)).text_color(Theme::text_caption()).child(text);
++        let centred = || div().flex_1().flex().flex_col().items_center().justify_center().gap(px(12.));
++        let Some(ui) = self.cover_ui.unsplash.as_ref().filter(|_| !client::key().is_empty()) else {
++            return centred()
++                .child(note(tr("在设置里填写 Unsplash 的 Access Key 后，就可以在这里搜索图片作封面", "Enter your Unsplash access key in Settings to search its photos for a cover here").into()))
++                .child(Button::primary("cover-unsplash-settings").relative().children(crate::devtools::anchor_probe("cover-unsplash-settings")).sized(ButtonSize::Sm).label(tr("去设置", "Open Settings")).on_click(cx.listener(|e, _, window, cx| {
++                    e.menu = None;
++                    crate::shell::ask(window.window_handle(), crate::shell::Ask::UnsplashSettings, cx);
++                })))
++                .into_any_element();
++        };
++        let search = Field::new("cover-unsplash-search").relative().children(crate::devtools::anchor_probe("cover-unsplash-search")).sized(FieldSize::Sm).mx(px(16.)).mt(px(12.))
++            .child(icon("search", 16., color::muted_foreground()))
++            .child(div().flex_1().min_w_0().child(ui.field.clone()));
++        let retry = |label: &'static str| Button::outline("cover-unsplash-more").relative().children(crate::devtools::anchor_probe("cover-unsplash-more")).sized(ButtonSize::Sm).label(label);
++        let body = if ui.list.photos.is_empty() {
++            match ui.failed {
++                Some(f) => centred().child(note(f.message())).child(retry(tr("重试", "Retry")).on_click(cx.listener(|e, _, _, cx| {
++                    let Some(q) = e.cover_ui.unsplash.as_ref().map(|ui| ui.query.clone()) else { return };
++                    e.list_unsplash(q, false, cx)
++                }))),
++                None if ui.asking.is_some() => centred().child(Spinner::new(20.)),
++                None => centred().child(note(tr("没有找到图片，换个英文关键词试试", "No photos found. Try other words.").into())),
++            }.into_any_element()
++        } else {
++            let next = |label: &'static str, cx: &mut Context<Self>| retry(label).on_click(cx.listener(|e, _, _, cx| {
++                let Some(q) = e.cover_ui.unsplash.as_ref().map(|ui| ui.query.clone()) else { return };
++                e.list_unsplash(q, true, cx)
++            }));
++            let foot = match (ui.asking.is_some(), ui.failed) {
++                (true, _) => Some(Spinner::new(16.).into_any_element()),
++                (_, Some(f)) => Some(div().flex().flex_col().items_center().gap(px(8.)).child(note(f.message())).child(next(tr("重试", "Retry"), cx)).into_any_element()),
++                _ if ui.list.more => Some(next(tr("加载更多", "Load more"), cx).into_any_element()),
++                _ => None,
++            };
++            div().id("cover-unsplash").flex_1().min_h_0().mt(px(12.)).overflow_y_scroll().track_scroll(&ui.scroll)
++                .child(div().flex().flex_wrap().pl(px(10.)).children(ui.list.photos.iter().enumerate().map(|(i, p)| self.unsplash_photo(i, p, ui, cx))))
++                .children(foot.map(|f| div().pt(px(2.)).pb(px(14.)).flex().justify_center().child(f)))
++                .child(crate::design::scroll::bar("cover-unsplash", &ui.scroll, 0.))
++                .into_any_element()
++        };
++        div().flex_1().min_h_0().flex().flex_col().child(search).child(body).into_any_element()
++    }
++
++    /// A photo as the gallery shows its own (118×64), its photographer under it.
++    fn unsplash_photo(&self, i: usize, p: &Photo, ui: &UnsplashUi, cx: &mut Context<Self>) -> Div {
++        let taking = ui.taking.as_ref().is_some_and(|(id, _)| *id == p.id);
++        let (photo, profile) = (p.clone(), p.profile());
++        div().w(px(118.)).mx(px(6.)).mb(px(8.))
++            .child(
++                div().id(("cover-unsplash-photo", i)).relative().h(px(64.)).rounded(px(6.)).overflow_hidden().cursor_control()
++                    .bg(p.color.map_or_else(color::muted, |c| rgb(c).into()))
++                    .children(ui.thumbs.get(&p.id).map(|f| super::image::picture(f, 160.).size_full().rounded(px(6.)).object_fit(ObjectFit::Cover)))
++                    .child(
++                        div().id(("cover-unsplash-mask", i)).absolute().inset_0().rounded(px(6.)).border_1().border_color(Theme::swatch_border())
++                            .map(|d| if taking { d.bg(theme::rgbaf(0, 0, 0, 0.4)).flex().items_center().justify_center().child(Spinner::new(18.).color(gpui::white())) }
++                                else { d.hover(|s| s.bg(theme::rgbaf(0, 0, 0, 0.15))).active(|s| s.bg(theme::rgbaf(0, 0, 0, 0.2))) }),
++                    )
++                    .children(crate::devtools::anchor_probe(format!("cover-unsplash-photo-{i}")))
++                    .on_click(cx.listener(move |e, _, _, cx| e.take_unsplash(photo.clone(), cx))),
++            )
++            .child(
++                div().id(("cover-unsplash-by", i)).mt(px(2.)).h(px(16.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption())
++                    .overflow_hidden().whitespace_nowrap().text_ellipsis().cursor_control().hover(|s| s.text_color(Theme::text()))
++                    .child(p.author.clone())
++                    .on_click(cx.listener(move |_, _, _, cx| { crate::urls::open(cx, &profile); })),
++            )
++    }
++
++    /// Over a cover from Unsplash, with its other buttons: who took it, and where it is from.
++    pub(super) fn cover_credit(&self, src: &str) -> Option<Div> {
++        let (author, user) = client::credit(src)?;
++        let link = |id: &'static str, text: String, url: String| div().id(id).cursor_control().hover(|s| s.underline()).child(text)
++            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
++            .on_click(move |_, _, cx| { crate::urls::open(cx, &url); });
++        // the drag tip's glass (`cover_el`): white on near-black over any photo
++        Some(div().px(px(8.)).py(px(3.)).rounded(px(6.)).bg(theme::rgbaf(0x14, 0x15, 0x17, 0.72)).text_size(px(12.)).line_height(px(18.)).text_color(gpui::white())
++            .flex().gap(px(4.))
++            .child(link("cover-credit-author", author, client::profile(&user)))
++            .child("/")
++            .child(link("cover-credit-unsplash", "Unsplash".into(), client::HOME.into())))
++    }
++}
+diff --git a/src/editor/view.rs b/src/editor/view.rs
+index 21015acab268ef1bfe030cd04c6733ae6226376c..86beca27800a0e1acf28d71dea445218a792e870 100644
+--- a/src/editor/view.rs
++++ b/src/editor/view.rs
+@@ -164,9 +164,9 @@ pub enum Menu {
+     CellBg,
+     /// The LaTeX editor of the equation at `offset`.
+     Equation { block: BlockId, offset: usize },
+-    /// 编辑封面 and its 选择图片 panel (官方图库 / 本地上传).
++    /// 编辑封面 and its 选择图片 panel (官方图库 / 本地上传 / Unsplash).
+     CoverEdit,
+-    CoverPick { upload: bool },
++    CoverPick { tab: super::cover::CoverTab },
+     /// A click on the 文档信息 row: 选择要展示的文档信息, 隐藏文档信息.
+     Info,
+     /// 按钮设置 of the button at `offset`.
+diff --git a/src/l10n/strings/mod.rs b/src/l10n/strings/mod.rs
+index 305228a083e287ef4480b48a205e294ad547d04d..44e4c2b73c0aebf70946c2f751b1e59857dc781d 100644
+--- a/src/l10n/strings/mod.rs
++++ b/src/l10n/strings/mod.rs
+@@ -14,6 +14,7 @@ mod agent;
+ mod design;
+ mod core;
+ mod common;
++mod unsplash;
+ 
+ /// A Chinese key and its translations in [`LANGS`]'s order, "" where there is none yet.
+ pub type Row = (&'static str, [&'static str; 8]);
+@@ -22,7 +23,7 @@ pub type Row = (&'static str, [&'static str; 8]);
+ pub const LANGS: [&str; 8] = ["zh-TW", "ja", "ko", "fr", "es", "ar", "tr", "vi"];
+ /// Every feature's strings, in this order. A text two templates fit (`refill_any` takes the first:
+ /// `{} 项`, `这 {} 项`) has them both in `common`, in the order the tables always had them.
+-pub const ALL: [&[Row]; 12] = [common::STRINGS, shell::STRINGS, folders::STRINGS, editor::STRINGS, table::STRINGS, board::STRINGS, sync::STRINGS, files::STRINGS, mobile_web::STRINGS, agent::STRINGS, design::STRINGS, core::STRINGS];
++pub const ALL: [&[Row]; 13] = [common::STRINGS, shell::STRINGS, folders::STRINGS, editor::STRINGS, table::STRINGS, board::STRINGS, sync::STRINGS, files::STRINGS, mobile_web::STRINGS, agent::STRINGS, design::STRINGS, core::STRINGS, unsplash::STRINGS];
+ 
+ /// The strings of the language at `i` in [`LANGS`].
+ pub fn of(i: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
+diff --git a/src/l10n/strings/unsplash.rs b/src/l10n/strings/unsplash.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..434b74633650051b729ca72b211a9147a89cc352
+--- /dev/null
++++ b/src/l10n/strings/unsplash.rs
+@@ -0,0 +1,21 @@
++//! 选封面 › Unsplash and its setting: the Chinese key, then 繁體中文, 日本語, 한국어, Français, Español, العربية, Türkçe, Tiếng Việt.
++pub(super) const STRINGS: &[super::Row] = &[
++    ("用英文关键词搜索，按回车", ["用英文關鍵字搜尋，按 Return", "写真を検索して Return を押す", "사진을 검색하고 Return 키를 누르세요", "Rechercher des photos, puis Retour", "Busca fotos y pulsa Intro", "ابحث عن صور ثم اضغط Return", "Fotoğraf arayın, ardından Return’e basın", "Tìm ảnh rồi nhấn Return"]),
++    ("没有找到图片，换个英文关键词试试", ["找不到圖片，換個英文關鍵字試試", "写真が見つかりません。別の言葉でお試しください。", "사진을 찾지 못했습니다. 다른 단어로 검색해 보세요.", "Aucune photo trouvée. Essayez d’autres mots.", "No se encontraron fotos. Prueba con otras palabras.", "لم يُعثر على صور. جرّب كلمات أخرى.", "Fotoğraf bulunamadı. Başka sözcükler deneyin.", "Không tìm thấy ảnh. Hãy thử từ khác."]),
++    ("在设置里填写 Unsplash 的 Access Key 后，就可以在这里搜索图片作封面", ["在設定裡填寫 Unsplash 的 Access Key 後，就可以在這裡搜尋圖片作封面", "設定で Unsplash のアクセスキーを入力すると、ここで写真を検索してカバーにできます", "설정에서 Unsplash 액세스 키를 입력하면 여기서 사진을 검색해 커버로 쓸 수 있습니다", "Saisissez votre clé d’accès Unsplash dans les Réglages pour chercher ici une photo de couverture", "Introduce tu clave de acceso de Unsplash en Ajustes para buscar aquí una foto de portada", "أدخل مفتاح وصول Unsplash في الإعدادات للبحث هنا عن صورة غلاف", "Burada kapak fotoğrafı aramak için Ayarlar’da Unsplash erişim anahtarınızı girin", "Nhập khóa truy cập Unsplash trong Cài đặt để tìm ảnh bìa tại đây"]),
++    ("Unsplash 不认这个 Access Key，请到设置里检查", ["Unsplash 不接受這個 Access Key，請到設定裡檢查", "Unsplash がこのアクセスキーを受け付けません。設定で確認してください。", "Unsplash가 이 액세스 키를 받아들이지 않습니다. 설정에서 확인하세요.", "Unsplash refuse cette clé d’accès. Vérifiez-la dans les Réglages.", "Unsplash no acepta esta clave de acceso. Revísala en Ajustes.", "لا يقبل Unsplash مفتاح الوصول هذا. تحقق منه في الإعدادات.", "Unsplash bu erişim anahtarını kabul etmiyor. Ayarlar’dan denetleyin.", "Unsplash không chấp nhận khóa truy cập này. Hãy kiểm tra trong Cài đặt."]),
++    ("这一小时的 Unsplash 请求次数用完了，请稍后再试", ["這一小時的 Unsplash 請求次數用完了，請稍後再試", "この1時間の Unsplash リクエストを使い切りました。しばらくしてからお試しください。", "이번 시간의 Unsplash 요청을 모두 사용했습니다. 나중에 다시 시도하세요.", "Les requêtes Unsplash de cette heure sont épuisées. Réessayez plus tard.", "Se agotaron las solicitudes a Unsplash de esta hora. Inténtalo más tarde.", "استُنفدت طلبات Unsplash لهذه الساعة. حاول لاحقًا.", "Bu saatin Unsplash istekleri bitti. Daha sonra yeniden deneyin.", "Đã dùng hết lượt yêu cầu Unsplash trong giờ này. Hãy thử lại sau."]),
++    ("连接不上 Unsplash，请检查网络", ["無法連線到 Unsplash，請檢查網路", "Unsplash に接続できません。ネットワークを確認してください。", "Unsplash에 연결할 수 없습니다. 네트워크를 확인하세요.", "Impossible de joindre Unsplash. Vérifiez votre connexion.", "No se puede conectar con Unsplash. Revisa tu conexión.", "تعذّر الوصول إلى Unsplash. تحقق من اتصالك.", "Unsplash’e ulaşılamıyor. Bağlantınızı denetleyin.", "Không kết nối được Unsplash. Hãy kiểm tra mạng."]),
++    ("Unsplash 没有正常返回，请稍后再试", ["Unsplash 沒有正常回應，請稍後再試", "Unsplash から正しい応答がありません。しばらくしてからお試しください。", "Unsplash가 올바르게 응답하지 않았습니다. 나중에 다시 시도하세요.", "Unsplash n’a pas répondu correctement. Réessayez plus tard.", "Unsplash no respondió correctamente. Inténtalo más tarde.", "لم يستجب Unsplash بشكل صحيح. حاول لاحقًا.", "Unsplash düzgün yanıt vermedi. Daha sonra yeniden deneyin.", "Unsplash không phản hồi đúng. Hãy thử lại sau."]),
++    ("Access Key 保存失败", ["Access Key 儲存失敗", "アクセスキーを保存できませんでした", "액세스 키를 저장하지 못했습니다", "Échec de l’enregistrement de la clé d’accès", "No se pudo guardar la clave de acceso", "فشل حفظ مفتاح الوصول", "Erişim anahtarı kaydedilemedi", "Lưu khóa truy cập thất bại"]),
++    ("请先填写 Access Key", ["請先填寫 Access Key", "先にアクセスキーを入力してください", "먼저 액세스 키를 입력하세요", "Saisissez d’abord la clé d’accès", "Introduce primero la clave de acceso", "أدخل مفتاح الوصول أولًا", "Önce erişim anahtarını girin", "Hãy nhập khóa truy cập trước"]),
++    ("已连接 Unsplash", ["已連線到 Unsplash", "Unsplash に接続しました", "Unsplash에 연결됨", "Connecté à Unsplash", "Conectado a Unsplash", "تم الاتصال بـ Unsplash", "Unsplash’e bağlanıldı", "Đã kết nối Unsplash"]),
++    ("获取 Key", ["取得 Key", "キーを取得", "키 받기", "Obtenir une clé", "Obtener una clave", "الحصول على مفتاح", "Anahtar al", "Lấy khóa"]),
++    ("请求次数", ["請求次數", "リクエスト数", "요청 횟수", "Requêtes", "Solicitudes", "الطلبات", "İstekler", "Số lượt yêu cầu"]),
++    ("去设置", ["前往設定", "設定を開く", "설정 열기", "Ouvrir les Réglages", "Abrir Ajustes", "فتح الإعدادات", "Ayarlar’ı Aç", "Mở Cài đặt"]),
++    ("加载更多", ["載入更多", "さらに読み込む", "더 불러오기", "En charger plus", "Cargar más", "تحميل المزيد", "Daha fazla yükle", "Tải thêm"]),
++    ("图片下载失败，请重试", ["圖片下載失敗，請重試", "写真をダウンロードできませんでした。もう一度お試しください。", "사진을 내려받지 못했습니다. 다시 시도하세요.", "La photo n’a pas pu être téléchargée. Réessayez.", "No se pudo descargar la foto. Inténtalo de nuevo.", "تعذّر تنزيل الصورة. حاول مرة أخرى.", "Fotoğraf indirilemedi. Yeniden deneyin.", "Không tải được ảnh. Hãy thử lại."]),
++    ("已连接 Unsplash，这一小时还可以请求 {} 次（共 {} 次）", ["已連線到 Unsplash，這一小時還可以請求 {} 次（共 {} 次）", "Unsplash に接続しました。この1時間の残りリクエスト：{} / {}", "Unsplash에 연결됨: 이번 시간 남은 요청 {} / {}", "Connecté à Unsplash : {} requêtes restantes sur {} cette heure", "Conectado a Unsplash: quedan {} de {} solicitudes esta hora", "تم الاتصال بـ Unsplash: بقي {} من {} طلبات هذه الساعة", "Unsplash’e bağlanıldı: bu saat kalan istek {} / {}", "Đã kết nối Unsplash: còn {} / {} lượt yêu cầu trong giờ này"]),
++    ("填写后，选封面时可以搜索 Unsplash 的图片。在 Unsplash 新建一个应用，复制它的 Access Key，不需要 Application ID 和 Secret Key。只保存在这台电脑上。", ["填寫後，選封面時可以搜尋 Unsplash 的圖片。在 Unsplash 新增一個應用程式，複製它的 Access Key，不需要 Application ID 和 Secret Key。只儲存在這台電腦上。", "入力すると、カバーを選ぶときに Unsplash の写真を検索できます。Unsplash でアプリを作成し、その Access Key をコピーしてください。Application ID と Secret Key は不要です。このコンピュータにのみ保存されます。", "입력하면 커버를 고를 때 Unsplash 사진을 검색할 수 있습니다. Unsplash에서 앱을 만들고 Access Key를 복사하세요. Application ID와 Secret Key는 필요 없습니다. 이 컴퓨터에만 저장됩니다.", "Permet de chercher une photo de couverture sur Unsplash. Créez une application sur Unsplash et copiez sa Access Key ; l’Application ID et la Secret Key sont inutiles. Conservée sur cet ordinateur uniquement.", "Permite buscar en Unsplash una foto de portada. Crea una aplicación en Unsplash y copia su Access Key; no hacen falta el Application ID ni la Secret Key. Se guarda solo en este ordenador.", "يتيح البحث عن صورة غلاف في Unsplash. أنشئ تطبيقًا على Unsplash وانسخ Access Key الخاص به؛ لا حاجة إلى Application ID ولا Secret Key. يُحفظ على هذا الكمبيوتر فقط.", "Kapak için Unsplash fotoğraflarında arama yapmanızı sağlar. Unsplash’te bir uygulama oluşturup Access Key’ini kopyalayın; Application ID ve Secret Key gerekmez. Yalnızca bu bilgisayarda saklanır.", "Cho phép tìm ảnh bìa trên Unsplash. Tạo một ứng dụng trên Unsplash và sao chép Access Key; không cần Application ID và Secret Key. Chỉ lưu trên máy tính này."]),
++    ("Unsplash 限制每小时的请求次数，新应用是 50 次。每次搜索、加载更多和换上封面各用一次，显示图片不算。同样的搜索一天内不会重复请求。", ["Unsplash 限制每小時的請求次數，新應用程式是 50 次。每次搜尋、載入更多和換上封面各用一次，顯示圖片不算。同樣的搜尋一天內不會重複請求。", "Unsplash は1時間あたりのリクエスト数を制限しており、新しいアプリでは50回です。検索、さらに読み込む、カバーの設定でそれぞれ1回使い、写真の表示は数えません。同じ検索は1日以内に再送しません。", "Unsplash는 시간당 요청 수를 제한하며 새 앱은 50회입니다. 검색, 더 불러오기, 커버 설정에 각각 1회를 쓰고 사진 표시는 세지 않습니다. 같은 검색은 하루 안에 다시 보내지 않습니다.", "Unsplash limite les requêtes par heure : 50 pour une nouvelle application. Chaque recherche, chargement et couverture en utilise une ; afficher les photos n’en utilise pas. Une même recherche n’est pas renvoyée dans la journée.", "Unsplash limita las solicitudes por hora: 50 para una aplicación nueva. Cada búsqueda, carga adicional y portada usa una; mostrar fotos no cuenta. La misma búsqueda no se repite en un día.", "يحدّ Unsplash عدد الطلبات في الساعة: 50 للتطبيق الجديد. يستهلك كل بحث وتحميل إضافي وتعيين غلاف طلبًا واحدًا، ولا يُحسب عرض الصور. لا يُعاد إرسال البحث نفسه خلال يوم.", "Unsplash saatlik istek sayısını sınırlar: yeni bir uygulama için 50. Her arama, daha fazla yükleme ve kapak seçimi birer istek kullanır; fotoğrafları göstermek sayılmaz. Aynı arama bir gün içinde yeniden gönderilmez.", "Unsplash giới hạn số lượt yêu cầu mỗi giờ: 50 với ứng dụng mới. Mỗi lần tìm, tải thêm và đặt ảnh bìa dùng một lượt; hiển thị ảnh thì không. Cùng một tìm kiếm không gửi lại trong một ngày."]),
++];
+diff --git a/src/settings.rs b/src/settings.rs
+index d4b2574b79b08b0ead79a88fca6c7bf5deddc905..2162c50ba28fe1ee1c02d4df1ffac8dabb52e431 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -15,6 +15,8 @@ pub(crate) mod view;
+ mod shortcuts;
+ mod profile;
+ mod spelling;
++#[cfg(not(any(mobile, target_family = "wasm")))]
++mod unsplash;
+ mod sync;
+ mod agent;
+ mod own_server;
+diff --git a/src/settings/unsplash.rs b/src/settings/unsplash.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c55ac21bd2e0aa5c4251b9246945b792a796ff2
+--- /dev/null
++++ b/src/settings/unsplash.rs
+@@ -0,0 +1,65 @@
++//! 设置 › 网络与隐私 › Unsplash: the access key covers are searched with (`editor::unsplash`).
++use crate::design::rows::{desc, group, row};
++use crate::design::{Button, ButtonSize, Field, FieldSize, Input};
++use crate::editor::unsplash::client;
++use crate::input::TextFieldEvent;
++use crate::l10n::tr;
++use crate::settings::view::SettingsView;
++use crate::ui::ToastKind;
++use gpui::*;
++use std::cell::RefCell;
++use std::collections::HashMap;
++
++thread_local! {
++    /// Each settings page's key field, made as it is first shown.
++    static FIELDS: RefCell<HashMap<EntityId, (Entity<Input>, Subscription)>> = Default::default();
++}
++
++impl SettingsView {
++    fn unsplash_field(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Input> {
++        let me = cx.entity_id();
++        if let Some(f) = FIELDS.with(|m| m.borrow().get(&me).map(|(f, _)| f.clone())) { return f }
++        let f = cx.new(|cx| {
++            let mut t = Input::new("Access Key", window, cx);
++            (t.placeholder_color, t.masked) = (crate::theme::Theme::text_disabled(), true);
++            t.set_text(&client::key(), cx);
++            t
++        });
++        // saved as it is typed or pasted
++        let sub = cx.subscribe(&f, |w, f, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) {
++            let key = f.read(cx).text.trim().to_string();
++            if key != client::key() && let Err(e) = client::set_key(&key) { w.show_toast_kind(ToastKind::Error, &format!("{}: {e}", tr("Access Key 保存失败", "Saving the access key failed")), cx) }
++        });
++        FIELDS.with(|m| m.borrow_mut().insert(me, (f.clone(), sub)));
++        cx.on_release(move |_, _| { FIELDS.with(|m| m.borrow_mut().remove(&me)); }).detach();
++        f
++    }
++
++    /// 检测连接: one request, for the photos the panel opens on, and what is left of the hour's.
++    fn check_unsplash(&mut self, cx: &mut Context<Self>) {
++        cx.spawn(async move |this, cx| {
++            let key = client::key();
++            let got = if key.is_empty() { None } else { Some(cx.background_spawn(async move { client::app().list(&key, "", 1, true) }).await) };
++            let _ = this.update(cx, |w, cx| match got {
++                None => w.show_toast_kind(ToastKind::Error, tr("请先填写 Access Key", "Enter the access key first"), cx),
++                Some(Err(f)) => w.show_toast_kind(ToastKind::Error, &f.message(), cx),
++                Some(Ok(_)) => {
++                    let left = client::app().left().map(|(left, all)| crate::localized_format!("已连接 Unsplash，这一小时还可以请求 {} 次（共 {} 次）", "Connected to Unsplash: {} of {} requests left this hour", left, all));
++                    w.show_toast_kind(ToastKind::Success, left.as_deref().unwrap_or(tr("已连接 Unsplash", "Connected to Unsplash")), cx)
++                }
++            });
++        }).detach();
++    }
++
++    pub(crate) fn unsplash_group(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
++        let field = self.unsplash_field(window, cx);
++        group("group-unsplash", Some("Unsplash"), vec![
++            row("Access Key", desc(tr("填写后，选封面时可以搜索 Unsplash 的图片。在 Unsplash 新建一个应用，复制它的 Access Key，不需要 Application ID 和 Secret Key。只保存在这台电脑上。", "With it, you can search Unsplash’s photos for a cover. Make an app on Unsplash and copy its Access Key; the Application ID and Secret Key aren’t needed. Kept on this computer only.")),
++                Field::new("unsplash-key").relative().children(crate::devtools::anchor_probe("unsplash-key")).sized(FieldSize::Sm).w(px(252.)).child(div().flex_1().min_w_0().child(field))).into_any_element(),
++            row(tr("请求次数", "Requests"), desc(tr("Unsplash 限制每小时的请求次数，新应用是 50 次。每次搜索、加载更多和换上封面各用一次，显示图片不算。同样的搜索一天内不会重复请求。", "Unsplash limits requests per hour: 50 for a new app. Each search, Load more and cover set uses one; showing photos doesn’t. The same search isn’t sent again within a day.")),
++                div().flex().gap(px(8.))
++                    .child(Button::outline("unsplash-apps").sized(ButtonSize::Sm).label(tr("获取 Key", "Get a key")).on_click(|_, _, cx| { crate::urls::open(cx, client::APPS_PAGE); }))
++                    .child(Button::outline("unsplash-check").relative().children(crate::devtools::anchor_probe("unsplash-check")).sized(ButtonSize::Sm).label(tr("检测连接", "Check connection")).on_click(cx.listener(|w, _, _, cx| w.check_unsplash(cx))))).into_any_element(),
++        ])
++    }
++}
+diff --git a/src/settings/view.rs b/src/settings/view.rs
+index a49dec192ee5a9ec910c04310a6378c68348f7fb..60745a8d4e2dc60982266bfa07286b9bbb96a46c 100644
+--- a/src/settings/view.rs
++++ b/src/settings/view.rs
+@@ -798,7 +798,7 @@ impl SettingsView {
+             Page::General => self.general_page(cx),
+             Page::Appearance => self.appearance_page(cx),
+             Page::Editing => self.editing_page(window, cx),
+-            Page::Privacy => self.privacy_page(cx),
++            Page::Privacy => self.privacy_page(window, cx),
+             Page::Shortcuts => self.shortcut_settings(cx),
+             Page::Sync => self.sync_page(cx),
+             Page::Agents => super::agent::page(cx),
+@@ -896,7 +896,7 @@ impl SettingsView {
+     }
+ 
+     /// 网络与隐私: everything that may go over the network on its own (split off 通用, 2026-12-04).
+-    fn privacy_page(&self, cx: &mut Context<Self>) -> AnyElement {
++    fn privacy_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+         let p = prefs();
+         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
+             .child(group("group-privacy", None, [
+@@ -913,6 +913,13 @@ impl SettingsView {
+             ].into_iter().flatten().collect()))
+             // 网络代理: every request Quiet makes on its own goes through it (moved here from 同步, 2026-12-08)
+             .when(!cfg!(target_family = "wasm") && !cfg!(target_os = "ios"), |d| d.child(self.proxy_group(cx)))
++            .map(|d| {
++                #[cfg(not(any(mobile, target_family = "wasm")))]
++                let d = d.child(self.unsplash_group(window, cx));
++                #[cfg(any(mobile, target_family = "wasm"))]
++                let _ = window;
++                d
++            })
+             .into_any_element()
+     }
+ 
+diff --git a/src/shell.rs b/src/shell.rs
+index e5918b3a8bb96b4ab5a9101b03a7de9f570a6ebc..d3613e1ceb389a11691ec71671777ee6c80723ab 100644
+--- a/src/shell.rs
++++ b/src/shell.rs
+@@ -69,6 +69,9 @@ pub enum Ask {
+     ShowComment { doc: String, thread: String },
+     /// 移出未被引用的文件 of the folder at this path: its confirm, for these files (name, bytes).
+     RemoveUnused(std::path::PathBuf, Vec<(String, u64)>),
++    /// 设置 › 网络与隐私, where the Unsplash access key goes.
++    #[cfg_attr(any(mobile, target_family = "wasm"), allow(dead_code))]
++    UnsplashSettings,
+     /// 锁定 (`on`) or 解锁 this page or folder row.
+     SetLocked { id: String, on: bool },
+     /// Run `then` once the open page's edits are on disk (`Workspace::save_before`), and the

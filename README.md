@@ -7,6 +7,7 @@
 - `0001-code-block.patch`：代码块不再显示标题栏和「请输入代码块名称」，上下留白收紧，点进代码后工具栏才出现在块内右上角，指针移上去边框不变。
 - `0002-guides.optional.patch`：内置指南里对应的说明。套不上时跳过，不影响出包。
 - `0003-theme-css.patch`：打开官方隐藏的「设置 › 外观 › 主题 CSS」，可以复制、编辑、恢复主题。官方放开后删掉这份即可。
+- `0004-unsplash.patch`：选封面时多一个 Unsplash 标签页，可以搜索图片作封面；在「设置 › 网络与隐私 › Unsplash」填写 Access Key。搜索结果保留一天，缩略图也有缓存。
 - `BASE`：补丁所基于的官方版本。
 
 ## 流程
@@ -23,11 +24,12 @@
 
 ```sh
 ./apply.sh <新标签> /tmp/quiet     # 看哪里冲突
-# 在 /tmp/quiet 里解决冲突后，把还没轮到的补丁也套上：
-git -C /tmp/quiet add -A && git -C /tmp/quiet apply --3way "$PWD/patches/<补丁>"
-# 再重新生成：
-git -C /tmp/quiet diff --binary --full-index <新标签> -- src ':!src/settings.rs' > patches/0001-code-block.patch
-git -C /tmp/quiet diff --binary --full-index <新标签> -- src/settings.rs > patches/0003-theme-css.patch
-git -C /tmp/quiet diff --binary --full-index <新标签> -- shared-mock > patches/0002-guides.optional.patch
+# 每份补丁在 /tmp/quiet 里是一个提交，提交名就是补丁文件名。停在冲突的那份时，解决冲突后提交，再套后面的：
+git -C /tmp/quiet add -A && git -C /tmp/quiet commit -m <补丁文件名>
+git -C /tmp/quiet apply --3way "$PWD/patches/<下一份>"   # 没有冲突也要像上面那样提交
+# 全部套完后重新生成：
+for c in $(git -C /tmp/quiet rev-list --reverse <新标签>..HEAD); do
+  git -C /tmp/quiet show --format= --binary --full-index "$c" > "patches/$(git -C /tmp/quiet log -1 --format=%s "$c")"
+done
 echo <新标签> > patches/BASE
 ```
