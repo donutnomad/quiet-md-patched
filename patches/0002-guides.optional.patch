@@ -1,0 +1,100 @@
+diff --git a/shared-mock/guides/src/03-tables.xml b/shared-mock/guides/src/03-tables.xml
+index 919a9a5cd63c20fefa61bd327c1cd556e8734427..31209b0b929fbcb54ffb309394cfa127497075b8 100644
+--- a/shared-mock/guides/src/03-tables.xml
++++ b/shared-mock/guides/src/03-tables.xml
+@@ -33,7 +33,7 @@
+ <h1>Inline code</h1><p>Use inline code for commands, filenames and function names: <code>brew install ripgrep</code> or <code>~/.zshrc</code>. Wrap text in backticks as you type, or select it and press <code>⌘ ⌃ C</code>.</p>
+ <h1>Code blocks</h1><h2>Insert a block</h2><ul><li>Type three backticks at the start of a line, then Space or Enter. Add a language, as in <code>```python</code>, to select it immediately.</li><li>Choose Code block from the slash menu, or press <code>⌘ ⌥ C</code>.</li><li>Use the block menu to turn an existing paragraph into code.</li></ul>
+ <p>Inside a code block, Tab inserts four spaces, Shift-Tab reduces indentation, and Enter starts a new line. Markdown formatting is disabled and pasted content is treated as plain text.</p>
+-<h2>Languages and highlighting</h2><p>Hover over a code block to choose its language. The searchable picker supports more than seventy languages.</p>
++<h2>Languages and highlighting</h2><p>Click in a code block and its toolbar appears in the top right corner; choose the language there. The searchable picker supports more than seventy languages.</p>
+ <pre lang="python" caption="fetch_weather.py"><code>import json
+ from urllib.request import urlopen
+ 
+@@ -80,9 +80,9 @@ ORDER  BY 1;</code></pre>
+ <pre lang="bash" caption="Back up your documents"><code># Create a dated archive of your documents.
+ cd ~/Documents
+ tar -czf "Quiet-$(date +%F).tar.gz" "Quiet Notes"</code></pre>
+-<h2>Names and wrapping</h2><p>Click the caption above a code block to give it a filename or a useful description. Long lines scroll horizontally by default. Enable wrapping in the block's controls when you would rather read them without scrolling.</p>
++<h2>Names and wrapping</h2><p>Choose Add caption from the block menu to give a code block a filename or a useful description, shown above the code. Long lines scroll horizontally by default. Turn on wrapping in the block's toolbar when you would rather read them without scrolling.</p>
+ <pre lang="plaintext" caption="Example error log" wrap="true"><code>2026-11-01 09:42:17.381 ERROR [save] No space left on device. The document remains unsaved; free some space and save again.</code></pre>
+-<h2>Copy and fold</h2><ul><li>The copy button copies the complete code block without its line numbers.</li><li>Use the triangle on the left to fold a long block.</li><li>The document theme controls line numbers. Craft, Feishu and Obsidian show them; Notion does not.</li></ul>
++<h2>Copy and fold</h2><ul><li>The toolbar's copy button copies the complete code block without its line numbers.</li><li>Its last button folds a long block to one line; click that line to open it again.</li><li>The document theme controls line numbers. Craft, Feishu and Obsidian show them; Notion does not.</li></ul>
+ <h1>Mermaid diagrams</h1><p>Mermaid describes a diagram in a few lines of text. Set a code block's language to Mermaid (or type <code>```mermaid</code> and a space at the start of a line) and Quiet draws the code as a diagram. Changing the diagram means changing the words: no boxes to drag, no arrows to line up.</p>
+ <pre lang="mermaid"><code>flowchart LR
+   A[Write] --&gt; B{Ready?}
+diff --git a/shared-mock/guides/src/zh/03-tables.xml b/shared-mock/guides/src/zh/03-tables.xml
+index bf303a37499ed5c937aa29753d27d338295a29c6..dcd36faf5ba2ca06009fec639e93b3a0728ec43d 100644
+--- a/shared-mock/guides/src/zh/03-tables.xml
++++ b/shared-mock/guides/src/zh/03-tables.xml
+@@ -33,7 +33,7 @@
+ <h1>行内代码</h1><p>命令、文件名和函数名适合写成行内代码，比如 <code>brew install ripgrep</code> 或 <code>~/.zshrc</code>。输入时用反引号把文字包起来，或者选中文字后按 <code>⌘ ⌃ C</code>。</p>
+ <h1>代码块</h1><h2>插入代码块</h2><ul><li>在行首输入三个反引号，再按空格或 Enter。如果在后面写上语言，比如 <code>```python</code>，会直接选好这种语言。</li><li>在斜杠菜单中选择“代码块”，或按 <code>⌘ ⌥ C</code>。</li><li>也可以通过块菜单，把已有的段落转换为代码块。</li></ul>
+ <p>在代码块里，Tab 会插入四个空格，Shift-Tab 减少缩进，Enter 换行。代码块内不识别 Markdown 格式，粘贴进来的内容一律按纯文本处理。</p>
+-<h2>语言与高亮</h2><p>把指针移到代码块上，就可以选择它的语言。语言选择器支持搜索，内置七十多种语言。</p>
++<h2>语言与高亮</h2><p>点一下代码块，右上角会出现工具栏，在那里选择语言。语言选择器支持搜索，内置七十多种语言。</p>
+ <pre lang="python" caption="fetch_weather.py"><code>import json
+ from urllib.request import urlopen
+ 
+@@ -80,9 +80,9 @@ ORDER  BY 1;</code></pre>
+ <pre lang="bash" caption="备份文档"><code># 给文档打一个带日期的压缩包。
+ cd ~/Documents
+ tar -czf "Quiet-$(date +%F).tar.gz" "Quiet Notes"</code></pre>
+-<h2>命名与换行</h2><p>点击代码块上方的描述，可以写上文件名或一句说明。长代码行默认横向滚动；如果更想不滚动就能读完，可以在代码块的控件里打开“自动换行”。</p>
++<h2>命名与换行</h2><p>在块菜单里选“添加标题”，可以给代码块写上文件名或一句说明，显示在代码上方。长代码行默认横向滚动；如果更想不滚动就能读完，可以在代码块的工具栏里打开“自动换行”。</p>
+ <pre lang="plaintext" caption="错误日志示例" wrap="true"><code>2026-11-01 09:42:17.381 ERROR [save] 磁盘空间不足（No space left on device）。文档尚未保存，请先清理出一些磁盘空间，然后再重新保存这篇文档。</code></pre>
+-<h2>复制与折叠</h2><ul><li>点击复制按钮，会复制整个代码块的内容，不带行号。</li><li>代码块很长时，可以点左侧的三角形把它折叠起来。</li><li>是否显示行号由文档主题决定：Craft、飞书和 Obsidian 显示行号，Notion 不显示。</li></ul>
++<h2>复制与折叠</h2><ul><li>点击工具栏里的复制按钮，会复制整个代码块的内容，不带行号。</li><li>代码块很长时，可以点工具栏最后的按钮把它收成一行，再点这一行就会展开。</li><li>是否显示行号由文档主题决定：Craft、飞书和 Obsidian 显示行号，Notion 不显示。</li></ul>
+ <h1>Mermaid 图</h1><p>Mermaid 是一种用几行文字描述图的写法。把代码块的语言设成 Mermaid（或者在行首输入 <code>```mermaid</code> 再按空格），Quiet 就会把代码画成图。改图就是改文字：不用拖方框，也不用对齐箭头。</p>
+ <pre lang="mermaid"><code>flowchart LR
+   A[写作] --&gt; B{写好了？}
+diff --git "a/shared-mock/library-zh/\346\226\207\346\241\243/\350\241\250\346\240\274\343\200\201\345\210\206\346\240\217\343\200\201\344\273\243\347\240\201\344\270\216\345\205\254\345\274\217.xml" "b/shared-mock/library-zh/\346\226\207\346\241\243/\350\241\250\346\240\274\343\200\201\345\210\206\346\240\217\343\200\201\344\273\243\347\240\201\344\270\216\345\205\254\345\274\217.xml"
+index f9d2112e4f5b824786f5e75463a872cc31dc01f6..8f2f39abd759a3965d1908be208fef19811ed7c8 100644
+--- "a/shared-mock/library-zh/\346\226\207\346\241\243/\350\241\250\346\240\274\343\200\201\345\210\206\346\240\217\343\200\201\344\273\243\347\240\201\344\270\216\345\205\254\345\274\217.xml"
++++ "b/shared-mock/library-zh/\346\226\207\346\241\243/\350\241\250\346\240\274\343\200\201\345\210\206\346\240\217\343\200\201\344\273\243\347\240\201\344\270\216\345\205\254\345\274\217.xml"
+@@ -33,7 +33,7 @@
+ <h1>行内代码</h1><p>命令、文件名和函数名适合写成行内代码，比如 <code>brew install ripgrep</code> 或 <code>~/.zshrc</code>。输入时用反引号把文字包起来，或者选中文字后按 <code>⌘ ⌃ C</code>。</p>
+ <h1>代码块</h1><h2>插入代码块</h2><ul><li>在行首输入三个反引号，再按空格或 Enter。如果在后面写上语言，比如 <code>```python</code>，会直接选好这种语言。</li><li>在斜杠菜单中选择“代码块”，或按 <code>⌘ ⌥ C</code>。</li><li>也可以通过块菜单，把已有的段落转换为代码块。</li></ul>
+ <p>在代码块里，Tab 会插入四个空格，Shift-Tab 减少缩进，Enter 换行。代码块内不识别 Markdown 格式，粘贴进来的内容一律按纯文本处理。</p>
+-<h2>语言与高亮</h2><p>把指针移到代码块上，就可以选择它的语言。语言选择器支持搜索，内置七十多种语言。</p>
++<h2>语言与高亮</h2><p>点一下代码块，右上角会出现工具栏，在那里选择语言。语言选择器支持搜索，内置七十多种语言。</p>
+ <pre lang="python" caption="fetch_weather.py"><code>import json
+ from urllib.request import urlopen
+ 
+@@ -80,9 +80,9 @@ ORDER  BY 1;</code></pre>
+ <pre lang="bash" caption="备份文档"><code># 给文档打一个带日期的压缩包。
+ cd ~/Documents
+ tar -czf "Quiet-$(date +%F).tar.gz" "Quiet Notes"</code></pre>
+-<h2>命名与换行</h2><p>点击代码块上方的描述，可以写上文件名或一句说明。长代码行默认横向滚动；如果更想不滚动就能读完，可以在代码块的控件里打开“自动换行”。</p>
++<h2>命名与换行</h2><p>在块菜单里选“添加标题”，可以给代码块写上文件名或一句说明，显示在代码上方。长代码行默认横向滚动；如果更想不滚动就能读完，可以在代码块的工具栏里打开“自动换行”。</p>
+ <pre lang="plaintext" caption="错误日志示例" wrap="true"><code>2026-11-01 09:42:17.381 ERROR [save] 磁盘空间不足（No space left on device）。文档尚未保存，请先清理出一些磁盘空间，然后再重新保存这篇文档。</code></pre>
+-<h2>复制与折叠</h2><ul><li>点击复制按钮，会复制整个代码块的内容，不带行号。</li><li>代码块很长时，可以点左侧的三角形把它折叠起来。</li><li>是否显示行号由文档主题决定：Craft、飞书和 Obsidian 显示行号，Notion 不显示。</li></ul>
++<h2>复制与折叠</h2><ul><li>点击工具栏里的复制按钮，会复制整个代码块的内容，不带行号。</li><li>代码块很长时，可以点工具栏最后的按钮把它收成一行，再点这一行就会展开。</li><li>是否显示行号由文档主题决定：Craft、飞书和 Obsidian 显示行号，Notion 不显示。</li></ul>
+ <h1>Mermaid 图</h1><p>Mermaid 是一种用几行文字描述图的写法。把代码块的语言设成 Mermaid（或者在行首输入 <code>```mermaid</code> 再按空格），Quiet 就会把代码画成图。改图就是改文字：不用拖方框，也不用对齐箭头。</p>
+ <pre lang="mermaid"><code>flowchart LR
+   A[写作] --&gt; B{写好了？}
+diff --git a/shared-mock/library/Documents/Tables, columns, code and equations.xml b/shared-mock/library/Documents/Tables, columns, code and equations.xml
+index abe923b886e91b613f2818650b1e0c11cc02e12d..48713338cada8548afcdb330b62c122c4ec4f70a 100644
+--- a/shared-mock/library/Documents/Tables, columns, code and equations.xml	
++++ b/shared-mock/library/Documents/Tables, columns, code and equations.xml	
+@@ -33,7 +33,7 @@
+ <h1>Inline code</h1><p>Use inline code for commands, filenames and function names: <code>brew install ripgrep</code> or <code>~/.zshrc</code>. Wrap text in backticks as you type, or select it and press <code>⌘ ⌃ C</code>.</p>
+ <h1>Code blocks</h1><h2>Insert a block</h2><ul><li>Type three backticks at the start of a line, then Space or Enter. Add a language, as in <code>```python</code>, to select it immediately.</li><li>Choose Code block from the slash menu, or press <code>⌘ ⌥ C</code>.</li><li>Use the block menu to turn an existing paragraph into code.</li></ul>
+ <p>Inside a code block, Tab inserts four spaces, Shift-Tab reduces indentation, and Enter starts a new line. Markdown formatting is disabled and pasted content is treated as plain text.</p>
+-<h2>Languages and highlighting</h2><p>Hover over a code block to choose its language. The searchable picker supports more than seventy languages.</p>
++<h2>Languages and highlighting</h2><p>Click in a code block and its toolbar appears in the top right corner; choose the language there. The searchable picker supports more than seventy languages.</p>
+ <pre lang="python" caption="fetch_weather.py"><code>import json
+ from urllib.request import urlopen
+ 
+@@ -80,9 +80,9 @@ ORDER  BY 1;</code></pre>
+ <pre lang="bash" caption="Back up your documents"><code># Create a dated archive of your documents.
+ cd ~/Documents
+ tar -czf "Quiet-$(date +%F).tar.gz" "Quiet Notes"</code></pre>
+-<h2>Names and wrapping</h2><p>Click the caption above a code block to give it a filename or a useful description. Long lines scroll horizontally by default. Enable wrapping in the block's controls when you would rather read them without scrolling.</p>
++<h2>Names and wrapping</h2><p>Choose Add caption from the block menu to give a code block a filename or a useful description, shown above the code. Long lines scroll horizontally by default. Turn on wrapping in the block's toolbar when you would rather read them without scrolling.</p>
+ <pre lang="plaintext" caption="Example error log" wrap="true"><code>2026-11-01 09:42:17.381 ERROR [save] No space left on device. The document remains unsaved; free some space and save again.</code></pre>
+-<h2>Copy and fold</h2><ul><li>The copy button copies the complete code block without its line numbers.</li><li>Use the triangle on the left to fold a long block.</li><li>The document theme controls line numbers. Craft, Feishu and Obsidian show them; Notion does not.</li></ul>
++<h2>Copy and fold</h2><ul><li>The toolbar's copy button copies the complete code block without its line numbers.</li><li>Its last button folds a long block to one line; click that line to open it again.</li><li>The document theme controls line numbers. Craft, Feishu and Obsidian show them; Notion does not.</li></ul>
+ <h1>Mermaid diagrams</h1><p>Mermaid describes a diagram in a few lines of text. Set a code block's language to Mermaid (or type <code>```mermaid</code> and a space at the start of a line) and Quiet draws the code as a diagram. Changing the diagram means changing the words: no boxes to drag, no arrows to line up.</p>
+ <pre lang="mermaid"><code>flowchart LR
+   A[Write] --&gt; B{Ready?}

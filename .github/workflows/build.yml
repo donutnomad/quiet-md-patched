@@ -1,0 +1,179 @@
+name: 打包
+
+on:
+  schedule:
+    - cron: '23 1 * * *' # 每天 09:23（北京时间）
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 官方版本标签，如 v0.2.19；留空用最新版
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: 查新版本、试套补丁
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      build: ${{ steps.pick.outputs.build }}
+      tag: ${{ steps.pick.outputs.tag }}
+      name: ${{ steps.pick.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.tag }}
+        run: |
+          tag=${WANT:-$(gh api repos/s1dashu/quiet-md/releases/latest --jq .tag_name)}
+          [[ $tag =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::不认识的标签：$tag"; exit 1; }
+          # 同一官方版本、同一份补丁只打一次；补丁改了，后缀就变，会重新打。
+          name=$tag-p$(cat patches/*.patch | sha256sum | cut -c1-7)
+          build=true
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "any(.[]; .tag_name == \"$name\")")" = true ]; then
+            build=false; echo "$name 已经打过包" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$(gh api "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" --jq "any(.[]; .title == \"打包失败：$name\")")" = true ]; then
+            build=false; echo "$name 上次失败过，不自动重试；更新补丁或手动运行" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          printf 'tag=%s\nname=%s\nbuild=%s\n' "$tag" "$name" "$build" | tee -a "$GITHUB_OUTPUT"
+      - name: 试套补丁
+        if: steps.pick.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: ./apply.sh "$TAG" "$RUNNER_TEMP/quiet"
+
+  # 检查放在 Linux 上：私有仓库的 macOS 时间贵得多，这里过了才开始打包。
+  check:
+    name: ${{ matrix.what }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        include:
+          - what: clippy
+            run: cargo clippy --profile quick --locked --workspace --all-targets --features quiet_md/devtools -- -D warnings
+          - what: 单元测试
+            run: cargo test --profile quick --locked --no-fail-fast -p quiet_md -p fdl_core --features quiet_md/devtools
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libwayland-dev libx11-xcb-dev libvulkan-dev libssl-dev python3 imagemagick fonts-noto-core fonts-noto-cjk
+      - env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: ./apply.sh "$TAG" quiet
+      - run: rustup component add clippy
+        working-directory: quiet
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: quiet
+          key: ${{ matrix.what }}
+          cache-on-failure: true
+      - run: ${{ matrix.run }}
+        working-directory: quiet
+
+  package:
+    name: 打包并自检（Apple 芯片）
+    needs: [plan, check]
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: ./apply.sh "$TAG" quiet
+      - run: rustup show active-toolchain || rustup toolchain install
+        working-directory: quiet
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: quiet
+          cache-on-failure: true
+      - name: 打包
+        working-directory: quiet
+        env:
+          SIGNING_IDENTITY: '-'
+          DMG_PLAIN: '1'
+          QUIET_NO_TELEMETRY: '1'
+        run: scripts/release.sh
+      - name: 自检
+        working-directory: quiet
+        env:
+          QUIET_NO_TELEMETRY: '1'
+        run: scripts/self-test-macos.sh dist-release.*/quiet-md-*-unsigned.zip "$RUNNER_TEMP/self-test"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dmg
+          path: |
+            quiet/dist-release.*/quiet-md-*-unsigned.dmg
+            quiet/dist-release.*/quiet-md-*-unsigned.dmg.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  # 只有这一步能写仓库；上游的代码不在这里运行。
+  publish:
+    name: 发布到本仓库
+    needs: [plan, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      NAME: ${{ needs.plan.outputs.name }}
+    steps:
+      - run: |
+          gh run download "$GITHUB_RUN_ID" -n dmg -D dmg
+          find dmg -type f -name 'quiet-md-*' -exec mv {} . \;
+          sha256sum -c quiet-md-*.sha256
+          gh release create "$NAME" quiet-md-*.dmg quiet-md-*.sha256 --target "$GITHUB_SHA" --title "$NAME" \
+            --notes "官方 [$TAG](https://github.com/s1dashu/quiet-md/releases/tag/$TAG) 加本仓库的补丁。Apple 芯片，未公证。"
+
+  report:
+    name: 失败时开 issue
+    needs: [plan, check, package, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: 打包失败：${{ needs.plan.outputs.name || '没能确定版本' }}
+      RESULT: 套补丁 ${{ needs.plan.result }}；检查 ${{ needs.check.result }}；打包 ${{ needs.package.result }}；发布 ${{ needs.publish.result }}
+    steps:
+      - run: |
+          url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" --jq "any(.[]; .title == \"$TITLE\")")" = true ] && exit 0
+          gh issue create --title "$TITLE" --body "$RESULT
+
+          日志：$url
+
+          同一版本不会每天自动重试。更新补丁后会重新打包，也可以在 Actions 里手动运行。"
