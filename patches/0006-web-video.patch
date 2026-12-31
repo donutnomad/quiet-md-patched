@@ -535,10 +535,10 @@ index 86beca27800a0e1acf28d71dea445218a792e870..8536b7e30ba3b1bd86b77ac0942d8c6c
          if self.start_multi(ev, window, cx) { return }
 diff --git a/src/editor/web_video.rs b/src/editor/web_video.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9bec6a18a87b6806badede69d07123d62d90de25
+index 0000000000000000000000000000000000000000..0e4f64291c3cd4969c63981d0ae1d5affed202c1
 --- /dev/null
 +++ b/src/editor/web_video.rs
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,377 @@
 +//! 网页视频: the player of a video on another site, in the page (`fdl_core::web_video`: which sites, and how the
 +//! block is kept). Its address pasted on an empty line becomes one (⌘Z: the link again), as do 「/」 › 网页视频 and a
 +//! link's 更多 › 转为视频. The site's player page is loaded as it is, with nothing put into it, in a WebKit view of
@@ -563,6 +563,7 @@ index 0000000000000000000000000000000000000000..9bec6a18a87b6806badede69d07123d6
 +    /// The player pressed last, whose toolbar shows until a press elsewhere, an edit or esc.
 +    pub(super) on: Option<BlockId>,
 +    /// Asked for with a click while 自动下载网络图片 is off.
++    #[cfg(target_os = "macos")]
 +    asked: std::collections::HashSet<BlockId>,
 +    /// The players of this note, alive while the note is drawn (`keep_videos`).
 +    #[cfg(target_os = "macos")]
@@ -586,6 +587,7 @@ index 0000000000000000000000000000000000000000..9bec6a18a87b6806badede69d07123d6
 +    }
 +
 +    /// A press on a player: its toolbar comes up, the caret stays where it is.
++    #[cfg(target_os = "macos")]
 +    fn press_video(&mut self, id: BlockId, cx: &mut Context<Self>) {
 +        (self.menu, self.slash, self.videos.on) = (None, None, Some(id));
 +        self.core.clear_block_sel();
