@@ -219,10 +219,10 @@ index d5f7e4ea3cfe5f302de5bf857554a9279058d5e9..bdd681b36b6add942deea74a589ea607
              _ => None,
 diff --git a/src/editor/unsplash/client.rs b/src/editor/unsplash/client.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1ce921905427033c851eaf1e252f2ee21d8a53a5
+index 0000000000000000000000000000000000000000..f05a0739fdebcd03506abb9229fdbc4031ab572d
 --- /dev/null
 +++ b/src/editor/unsplash/client.rs
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,392 @@
 +//! Unsplash's API, as the cover panel uses it. An access key has 50 requests an hour until Unsplash
 +//! approves its app (then 1000), and only what goes to `api.unsplash.com` counts, not the pictures: a
 +//! list is kept a day and stands in, however old, while a new one can't be had; thumbnails are kept too.
@@ -243,6 +243,8 @@ index 0000000000000000000000000000000000000000..1ce921905427033c851eaf1e252f2ee2
 +/// The most a page may ask for.
 +const PER_PAGE: usize = 30;
 +const FRESH: u64 = 24 * 3600;
++/// What shows before a search: a topic of wide photos.
++const CHOICE: &str = "/topics/wallpapers/photos";
 +/// What was kept and not renewed since goes.
 +const KEPT: u64 = 30 * 24 * 3600;
 +/// Links to Unsplash say where they come from, as its guidelines ask.
@@ -381,11 +383,11 @@ index 0000000000000000000000000000000000000000..1ce921905427033c851eaf1e252f2ee2
 +    /// Requests left this hour and the hour's allowance, as the last answer said.
 +    pub(crate) fn left(&self) -> Option<(u32, u32)> { *self.left.lock().unwrap() }
 +
-+    /// Page `page` (from 1) of the photos matching `query`, Unsplash's own choice when empty: the one kept
++    /// Page `page` (from 1) of the photos matching `query`, those of `CHOICE` when empty: the one kept
 +    /// if it is of today, unless `anew`. When Unsplash can't be asked, one kept from before.
 +    pub(crate) fn list(&self, key: &str, query: &str, page: usize, anew: bool) -> Result<Listed, Fail> {
 +        let query = query.trim();
-+        let file = self.dir.join("lists").join(super::super::image::remote_name(&format!("{}\n{page}", query.to_lowercase())));
++        let file = self.dir.join("lists").join(super::super::image::remote_name(&format!("{}\n{page}", if query.is_empty() { CHOICE.to_string() } else { query.to_lowercase() })));
 +        let kept = if anew { None } else { vfs::read(&file).ok().and_then(|b| serde_json::from_slice::<Kept>(&b).ok()) };
 +        if let Some(k) = &kept && now().abs_diff(k.at) < FRESH { return Ok(k.list.clone()) }
 +        match self.ask_list(key, query, page) {
@@ -399,13 +401,22 @@ index 0000000000000000000000000000000000000000..1ce921905427033c851eaf1e252f2ee2
 +    }
 +
 +    fn ask_list(&self, key: &str, query: &str, page: usize) -> Result<Listed, Fail> {
-+        let mut url = Url::parse(&format!("{}{}", self.api, if query.is_empty() { "/photos" } else { "/search/photos" })).map_err(|_| Fail::Offline)?;
-+        url.query_pairs_mut().append_pair("page", &page.to_string()).append_pair("per_page", &PER_PAGE.to_string());
-+        if !query.is_empty() { url.query_pairs_mut().append_pair("query", query).append_pair("orientation", "landscape").append_pair("content_filter", "high"); }
++        if !query.is_empty() { return self.ask_page(key, "/search/photos", page, &[("query", query), ("orientation", "landscape"), ("content_filter", "high")]) }
++        match self.ask_page(key, CHOICE, page, &[("orientation", "landscape")]) {
++            // the topic gone: the editorial feed, which can't be asked for wide photos alone and has few
++            Err(Fail::Status(404)) => self.ask_page(key, "/photos", page, &[]),
++            r => r,
++        }
++    }
++
++    fn ask_page(&self, key: &str, path: &str, page: usize, more: &[(&str, &str)]) -> Result<Listed, Fail> {
++        let mut url = Url::parse(&format!("{}{path}", self.api)).map_err(|_| Fail::Offline)?;
++        url.query_pairs_mut().append_pair("page", &page.to_string()).append_pair("per_page", &PER_PAGE.to_string()).extend_pairs(more);
 +        let r = self.ask(key, url.as_str())?;
 +        let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|_| Fail::Status(r.status))?;
-+        let all = if query.is_empty() { v.as_array() } else { v["results"].as_array() }.ok_or(Fail::Status(r.status))?;
-+        let more = v["total_pages"].as_u64().map_or(all.len() == PER_PAGE, |n| (page as u64) < n);
++        let all = v.as_array().or_else(|| v["results"].as_array()).ok_or(Fail::Status(r.status))?;
++        // (a page may hold fewer than asked for and not be the last)
++        let more = match (v["total_pages"].as_u64(), r.header("Link")) { (Some(n), _) => (page as u64) < n, (_, Some(l)) => l.contains("rel=\"next\""), _ => !all.is_empty() };
 +        Ok(Listed { photos: all.iter().filter_map(|v| Photo::read(v, &self.pictures)).collect(), more })
 +    }
 +
@@ -533,6 +544,24 @@ index 0000000000000000000000000000000000000000..1ce921905427033c851eaf1e252f2ee2
 +    }
 +
 +    #[test]
++    fn before_a_search_wide_photos_of_a_topic_show_or_the_feeds_once_it_is_gone() {
++        let dir = vfs::TestDir::new("qmd-unsplash");
++        let (url, seen) = server(|head, _| {
++            let at = format!("http://{}", head.lines().find_map(|l| l.to_lowercase().strip_prefix("host: ").map(str::to_string)).unwrap());
++            let one = |id: &str| serde_json::json!([photo(&at, id, 300, 200)]).to_string().into_bytes();
++            if head.contains("/photos?page=1&") && head.starts_with("GET /topics/") { return (200, "Link: <http://x/?page=2>; rel=\"next\"\r\n".into(), one("a")) }
++            if head.contains("page=2&") { return (200, "Link: <http://x/?page=1>; rel=\"prev\"\r\n".into(), one("b")) }
++            if head.starts_with("GET /topics/") { (404, String::new(), b"{}".to_vec()) } else { (200, String::new(), one("feed")) }
++        });
++        let c = Client::at(&url, dir.path().to_path_buf());
++        let of = |page| { let l = c.list("k", "", page, false).unwrap(); (l.photos[0].id.clone(), l.more) };
++        // one photo on a page of thirty, and there is more: as the answer says
++        assert_eq!((of(1), of(2), of(3)), (("a".into(), true), ("b".into(), false), ("feed".into(), true)));
++        assert!(seen.lock().unwrap()[0].starts_with("GET /topics/wallpapers/photos?page=1&per_page=30&orientation=landscape "), "{:?}", seen.lock().unwrap());
++        assert!(seen.lock().unwrap()[3].starts_with("GET /photos?page=3&per_page=30 "), "{:?}", seen.lock().unwrap());
++    }
++
++    #[test]
 +    fn a_refused_key_and_no_connection_say_so() {
 +        let dir = vfs::TestDir::new("qmd-unsplash");
 +        let (url, seen) = server(|_, _| (401, String::new(), b"{\"errors\":[\"OAuth error\"]}".to_vec()));
@@ -588,12 +617,12 @@ index 0000000000000000000000000000000000000000..1ce921905427033c851eaf1e252f2ee2
 +}
 diff --git a/src/editor/unsplash/mod.rs b/src/editor/unsplash/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae278c01851bfd57beaa3e7cb966deb62ded5a79
+index 0000000000000000000000000000000000000000..e39079b11c448c8f6c34ef197fde082a377b8030
 --- /dev/null
 +++ b/src/editor/unsplash/mod.rs
-@@ -0,0 +1,225 @@
-+//! 选择图片 › Unsplash: photos searched for, or Unsplash's own choice, one of them taken as the cover.
-+//! A search goes out on Enter, not at each letter, and more photos on a press: requests are few an hour
+@@ -0,0 +1,242 @@
++//! 选择图片 › Unsplash: photos searched for, or a topic's, one of them taken as the cover.
++//! A search goes out on Enter, not at each letter, and more photos as the end comes in view: requests are few an hour
 +//! (`client`). The photo is copied beside the document like any cover; its photographer is named under
 +//! it here and on the cover itself (`cover_credit`).
 +pub(crate) mod client;
@@ -622,6 +651,9 @@ index 0000000000000000000000000000000000000000..ae278c01851bfd57beaa3e7cb966deb6
 +    query: String,
 +    pages: usize,
 +    list: Listed,
++    /// The last page brought photos: the next is asked for by itself. One that brought none waits for a
++    /// press, so pages with nothing to show don't use up the hour's requests.
++    flowing: bool,
 +    failed: Option<Fail>,
 +    /// The list being asked for.
 +    asking: Option<Task<()>>,
@@ -645,7 +677,7 @@ index 0000000000000000000000000000000000000000..ae278c01851bfd57beaa3e7cb966deb6
 +                TextFieldEvent::Cancel => e.close_menu_focus(window, cx),
 +                _ => {}
 +            });
-+            self.cover_ui.unsplash = Some(UnsplashUi { field, _sub, query: String::new(), pages: 0, list: Listed::default(), failed: None, asking: None, taking: None, thumbs: HashMap::new(), waiting: VecDeque::new(), fetching: 0, scroll: ScrollHandle::new() });
++            self.cover_ui.unsplash = Some(UnsplashUi { field, _sub, query: String::new(), pages: 0, list: Listed::default(), flowing: false, failed: None, asking: None, taking: None, thumbs: HashMap::new(), waiting: VecDeque::new(), fetching: 0, scroll: ScrollHandle::new() });
 +        }
 +        let Some(ui) = &self.cover_ui.unsplash else { return };
 +        let (fh, query) = (ui.field.read(cx).focus_handle(cx), ui.query.clone());
@@ -675,6 +707,7 @@ index 0000000000000000000000000000000000000000..ae278c01851bfd57beaa3e7cb966deb6
 +                        let there: HashSet<String> = ui.list.photos.iter().map(|p| p.id.clone()).collect();
 +                        let new: Vec<Photo> = list.photos.into_iter().filter(|p| !there.contains(&p.id)).collect();
 +                        ui.waiting.extend(new.iter().filter(|p| !ui.thumbs.contains_key(&p.id)).cloned());
++                        ui.flowing = !new.is_empty();
 +                        ui.list.photos.extend(new);
 +                        (ui.list.more, ui.pages) = (list.more, page);
 +                    }
@@ -766,6 +799,7 @@ index 0000000000000000000000000000000000000000..ae278c01851bfd57beaa3e7cb966deb6
 +            let foot = match (ui.asking.is_some(), ui.failed) {
 +                (true, _) => Some(Spinner::new(16.).into_any_element()),
 +                (_, Some(f)) => Some(div().flex().flex_col().items_center().gap(px(8.)).child(note(f.message())).child(next(tr("重试", "Retry"), cx)).into_any_element()),
++                _ if ui.list.more && ui.flowing => Some(self.unsplash_end(cx)),
 +                _ if ui.list.more => Some(next(tr("加载更多", "Load more"), cx).into_any_element()),
 +                _ => None,
 +            };
@@ -776,6 +810,18 @@ index 0000000000000000000000000000000000000000..ae278c01851bfd57beaa3e7cb966deb6
 +                .into_any_element()
 +        };
 +        div().flex_1().min_h_0().flex().flex_col().child(search).child(body).into_any_element()
++    }
++
++    /// The end of the photos there are: coming near the view, it asks for the next page.
++    fn unsplash_end(&self, cx: &mut Context<Self>) -> AnyElement {
++        let me = cx.entity().downgrade();
++        div().relative().size(px(16.)).child(canvas(move |b, window, cx| {
++            if b.top() > window.content_mask().bounds.bottom() + px(120.) { return }
++            cx.defer(move |cx| { let _ = me.update(cx, |e, cx| {
++                let Some(q) = e.cover_ui.unsplash.as_ref().map(|ui| ui.query.clone()) else { return };
++                e.list_unsplash(q, true, cx)
++            }); });
++        }, |_, _, _, _| {}).absolute().inset_0()).into_any_element()
 +    }
 +
 +    /// A photo as the gallery shows its own (118×64), its photographer under it.
