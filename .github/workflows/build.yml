@@ -33,6 +33,7 @@ jobs:
       build: ${{ steps.pick.outputs.build }}
       tag: ${{ steps.pick.outputs.tag }}
       name: ${{ steps.pick.outputs.name }}
+      version: ${{ steps.pick.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,7 +53,8 @@ jobs:
           elif [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$(gh api "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" --jq "any(.[]; .title == \"打包失败：$name\")")" = true ]; then
             build=false; echo "$name 上次失败过，不自动重试；更新补丁或手动运行" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
-          printf 'tag=%s\nname=%s\nbuild=%s\n' "$tag" "$name" "$build" | tee -a "$GITHUB_OUTPUT"
+          # 应用内更新比较的版本：官方版本加运行序号，只改补丁也算新版本。
+          printf 'tag=%s\nname=%s\nbuild=%s\nversion=%s\n' "$tag" "$name" "$build" "${tag#v}.$GITHUB_RUN_NUMBER" | tee -a "$GITHUB_OUTPUT"
       - name: 试套补丁
         if: steps.pick.outputs.build == 'true'
         env:
@@ -99,6 +101,8 @@ jobs:
     needs: [plan, check]
     runs-on: macos-15
     timeout-minutes: 150
+    env:
+      BUILD_VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,14 +122,21 @@ jobs:
           SIGNING_IDENTITY: '-'
           DMG_PLAIN: '1'
           QUIET_NO_TELEMETRY: '1'
-        run: scripts/release.sh
+        run: |
+          export QUIET_PATCHED=$BUILD_VERSION QUIET_PATCHED_KEY=$(tail -n 1 ../update-key.pub)
+          scripts/release.sh
+          # 版本和公钥没编进去的包更新不了自己，不能发出去。
+          for s in "$QUIET_PATCHED" "$QUIET_PATCHED_KEY"; do LC_ALL=C grep -qaF -- "$s" dist-release.*/Quiet.app/Contents/MacOS/quiet_md; done
       - name: 自检
         working-directory: quiet
         env:
           QUIET_NO_TELEMETRY: '1'
         run: scripts/self-test-macos.sh dist-release.*/quiet-md-*-unsigned.zip "$RUNNER_TEMP/self-test"
       # 经缓存交给下一步：产物（artifact）的存储额度是整个账号共用的，满了就传不上去；缓存每个仓库单独有 10 GB。
-      - run: mkdir dmg && cp quiet/dist-release.*/quiet-md-*-unsigned.dmg quiet/dist-release.*/quiet-md-*-unsigned.dmg.sha256 dmg/
+      - run: |
+          mkdir dmg
+          for x in dmg zip; do cp quiet/dist-release.*/quiet-md-*-unsigned.$x "dmg/quiet-md-$BUILD_VERSION-macos-arm64.$x"; done
+          cd dmg; shasum -a 256 *.dmg > "quiet-md-$BUILD_VERSION-macos-arm64.dmg.sha256"; shasum -a 256 *.dmg *.zip > SHA256SUMS
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: dmg
@@ -144,17 +155,27 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.plan.outputs.tag }}
       NAME: ${{ needs.plan.outputs.name }}
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: dmg
           key: dmg-${{ github.run_id }}
           fail-on-cache-miss: true
-      - working-directory: dmg
+      - name: 安装 minisign
         run: |
-          sha256sum -c quiet-md-*.sha256
-          gh release create "$NAME" quiet-md-*.dmg quiet-md-*.sha256 --target "$GITHUB_SHA" --title "$NAME" \
-            --notes "官方 [$TAG](https://github.com/s1dashu/quiet-md/releases/tag/$TAG) 加本仓库的补丁。Apple 芯片，未公证。"
+          gh release download 2.0.1 -R jedisct1/minisign -p minisign-2.0.1-linux.tar.gz -D "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          echo 'a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d  minisign-2.0.1-linux.tar.gz' | sha256sum -c
+          tar xzf minisign-2.0.1-linux.tar.gz minisign-linux/x86_64/minisign
+          echo "$RUNNER_TEMP/minisign-linux/x86_64" >> "$GITHUB_PATH"
+      - name: 签名并发布
+        env:
+          QUIET_UPDATE_KEY: ${{ secrets.QUIET_UPDATE_KEY }}
+        run: ./publish.sh dmg
 
   report:
     name: 失败时开 issue

@@ -10,6 +10,7 @@
 - `0002-guides.optional.patch`：内置指南里对应的说明。套不上时跳过，不影响出包。
 - `0003-theme-css.patch`：打开官方隐藏的「设置 › 外观 › 主题 CSS」，可以复制、编辑、恢复主题。官方放开后删掉这份即可。
 - `0004-unsplash.patch`：选封面时多一个 Unsplash 标签页，可以搜索图片作封面；在「设置 › 网络与隐私 › Unsplash」填写 Access Key。搜索结果保留一天，缩略图也有缓存。
+- `0005-self-update.patch`：应用内更新改从本仓库的 Releases 下载，不再指向官方；「关于」里的版本多一个序号，如 0.2.19.12。
 - `BASE`：补丁所基于的官方版本。
 
 ## 流程
@@ -20,7 +21,11 @@
 
 ## 安装
 
-下载 Releases 里的 DMG，退出旧版，把 Quiet 拖进「应用程序」并替换。没有苹果公证，被拦下时到「系统设置 › 隐私与安全性」点「仍要打开」。这个版本不会自动更新，也不能用 Google 登录。
+下载 Releases 里的 DMG，退出旧版，把 Quiet 拖进「应用程序」并替换。没有苹果公证，被拦下时到「系统设置 › 隐私与安全性」点「仍要打开」。不能用 Google 登录。
+
+第一次手动装好后，应用会自己更新：有新版本时后台下载，窗口顶部出现绿色箭头，点一下重启即可。
+
+更新包用 Secrets 里的 `QUIET_UPDATE_KEY` 签名，应用用 `update-key.pub` 验证。换密钥：`minisign -G -E -W -p update-key.pub -s update.key`，提交新的公钥，再 `gh secret set QUIET_UPDATE_KEY < update.key`；已装的版本不认新密钥，要手动装一次。
 
 ## 更新补丁
 

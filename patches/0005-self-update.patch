@@ -1,0 +1,192 @@
+diff --git a/src/main.rs b/src/main.rs
+index 049aaeb622f50797c2c3c4c8d7fb77db2db75175..3eeae97dd456cbe7bbb19cf024e412edc8a45472 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -212,6 +212,7 @@ mod tree;
+ mod entries;
+ mod tree_writes;
+ mod ui;
++mod patched;
+ mod update;
+ mod page_order;
+ mod pictures;
+diff --git a/src/patched.rs b/src/patched.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5db045c4bfaa905003ac50b91d1ae4a3c18cfd6
+--- /dev/null
++++ b/src/patched.rs
+@@ -0,0 +1,40 @@
++//! 自用版 (quiet-md-patched): an official release with that repository's patches on top, packaged by its
++//! CI, updates from its releases and not from quiet.md, whose packages would undo the patches.
++//!
++//! CI names the build and the key it signs packages with while compiling; a build without the two is
++//! left as the official code has it (this one is ad-hoc signed: it would not update at all).
++
++/// `QUIET_PATCHED`: the official version and a build number (`0.2.19.12`), so new patches on the same
++/// official version are an update too.
++const BUILD: Option<&str> = option_env!("QUIET_PATCHED");
++pub(crate) const ON: bool = BUILD.is_some();
++/// What the updater compares and 关于 shows. The changelog keeps to the official number.
++pub(crate) const VERSION: &str = match BUILD { Some(v) => v, None => env!("CARGO_PKG_VERSION") };
++/// `QUIET_PATCHED_KEY`: the minisign public key of the repository's packages. The official one stays for
++/// what still comes from quiet.md.
++pub(crate) const KEY: &str = match (BUILD, option_env!("QUIET_PATCHED_KEY")) {
++    (Some(_), Some(k)) => k,
++    (Some(_), None) => panic!("QUIET_PATCHED needs QUIET_PATCHED_KEY"),
++    _ => "",
++};
++/// The newest release's files; `update-<platform>.json` is one of them.
++pub(crate) const LATEST: &str = "https://github.com/donutnomad/quiet-md-patched/releases/latest/download";
++/// Every release's files, `<tag>/<name>`.
++pub(crate) const PACKAGES: &str = "https://github.com/donutnomad/quiet-md-patched/releases/download/";
++/// The page to get a package from by hand.
++pub(crate) const PAGE: &str = "https://github.com/donutnomad/quiet-md-patched/releases/latest";
++
++#[cfg(test)]
++mod tests {
++    use crate::update::newer;
++
++    /// A build number orders builds of one official version and never outweighs a newer official one.
++    #[test]
++    fn build_numbers_come_after_the_official_version() {
++        assert!(newer("0.2.19.12", "0.2.19.9"));
++        assert!(newer("0.2.19.5", "0.2.19"));
++        assert!(newer("0.2.20.3", "0.2.19.40"));
++        assert!(!newer("0.2.18.90", "0.2.19.4"));
++        assert!(!newer("0.2.19.12", "0.2.19.12"));
++    }
++}
+diff --git a/src/settings/view.rs b/src/settings/view.rs
+index 60745a8d4e2dc60982266bfa07286b9bbb96a46c..ed81b0bbd4be0d04631308e293209e2d561ad81b 100644
+--- a/src/settings/view.rs
++++ b/src/settings/view.rs
+@@ -1378,7 +1378,7 @@ impl SettingsView {
+         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap)).child(div().w_full().pt(px(24.)).flex().flex_col().items_center().gap(px(10.))
+             .child(img(about_icon()).size(px(88.)))
+             .child(div().text_size(px(20.)).line_height(px(26.)).font_weight(FontWeight::SEMIBOLD).child("Quiet"))
+-            .child(div().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 5.)).text_color(Theme::text_caption()).child(format!("{} {}", tr("版本", "Version"), env!("CARGO_PKG_VERSION"))))
++            .child(div().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 5.)).text_color(Theme::text_caption()).child(format!("{} {}", tr("版本", "Version"), crate::patched::VERSION)))
+             .child(div().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).text_color(Theme::text_caption()).text_center()
+                 // the same line on every platform (the user, 2026-12-18)
+                 .child(tr("轻量、美观、高性能的本地笔记，为人与 Agent 协作而生。", "Beautiful, lightweight, high-performance local notes, made for people and agents to work together."))))
+diff --git a/src/update.rs b/src/update.rs
+index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31adabc22764 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
+ use std::process::Stdio;
+ use std::time::Duration;
+ use crate::curl::{CurlProxy, curl_proxy, curl_via};
++use crate::patched;
+ // Programs run on the desktop only.
+ #[cfg(any(target_os = "macos", not(unix)))]
+ use crate::platform::command;
+@@ -59,11 +60,11 @@ use std::process::Command;
+ pub struct Host { pub quit: fn(&mut App), pub main_window: fn(&App) -> Option<AnyWindowHandle> }
+ pub static HOST: std::sync::OnceLock<Host> = std::sync::OnceLock::new();
+ 
+-const BASE: &str = "https://download.quiet.md/latest";
++const BASE: &str = if patched::ON { patched::LATEST } else { "https://download.quiet.md/latest" };
+ /// Where every package lives (`v<version>/<name>`); a manifest naming any
+ /// other host is refused.
+-const PACKAGES: &str = "https://download.quiet.md/";
+-const KEY: &str = match option_env!("QUIET_MD_UPDATE_PUBKEY") { Some(k) => k, None => include_str!("../packaging/update-key.pub") };
++const PACKAGES: &str = if patched::ON { patched::PACKAGES } else { "https://download.quiet.md/" };
++const KEY: &str = if patched::ON { patched::KEY } else { match option_env!("QUIET_MD_UPDATE_PUBKEY") { Some(k) => k, None => include_str!("../packaging/update-key.pub") } };
+ 
+ #[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
+ pub struct Manifest {
+@@ -341,7 +342,7 @@ pub fn install(cx: &mut App) {
+ }
+ 
+ /// Where a copy that cannot update itself gets the new version.
+-const WEBSITE: &str = "https://quiet.md";
++const WEBSITE: &str = if patched::ON { patched::PAGE } else { "https://quiet.md" };
+ 
+ /// A package is ready with every window closed and Quiet in the tray: a notice from there, once per
+ /// version, and its menu offers 重启以更新. A window says so with the header's update button alone
+@@ -367,7 +368,8 @@ pub fn rollback_state(cx: &App) -> RollbackState { cx.try_global::<RollbackState
+ 
+ /// This copy can put another version in its place (an installed, release-signed build): else
+ /// 更新日志 offers the version's download page instead.
+-pub fn can_replace_itself() -> bool { supported() }
++/// Never 自用版: quiet.md's packages are not signed with its key, nor do they carry the patches.
++pub fn can_replace_itself() -> bool { supported() && !patched::ON }
+ 
+ /// Where `version`'s packages are: `v<version>/` beside `latest/` (a test server's too).
+ fn release_base(version: &str) -> String {
+@@ -495,6 +497,8 @@ const POLICY_EVERY: Duration = Duration::from_secs(3600);
+ const POLICY_RETRY: Duration = Duration::from_secs(600);
+ 
+ fn policy_due(cx: &App) -> bool {
++    // 自用版 has no policy, and quiet.md does not count its copies.
++    if patched::ON { return false }
+     let Some(u) = cx.try_global::<Updater>() else { return false };
+     let waiting = u.forced.is_some() && !matches!(u.state, State::Downloading(_) | State::Ready(..) | State::Installing(_));
+     policy_due_of(crate::prefs::prefs().auto_update, u.policy_busy, waiting, u.policy_last.map(|t| t.elapsed()))
+@@ -648,7 +652,7 @@ fn fetch_required() -> Result<Required, Error> {
+         Err(e) => Some(std::fs::read(policy_cache()).ok().and_then(|b| verify_policy(&b, &key)).ok_or(Error::Failed(e))?),
+     };
+     let Some(policy) = policy else { return Ok(Required::None) };
+-    let Some(min) = required_version(&policy, platform, env!("CARGO_PKG_VERSION")) else { return Ok(Required::None) };
++    let Some(min) = required_version(&policy, platform, patched::VERSION) else { return Ok(Required::None) };
+     let manifest = match read_manifest(platform) {
+         Ok(m) if !offers(&m, &min) => {
+             crate::logging::write(&format!("update policy: requires {min} but the newest package is {}; nothing forced", m.version));
+@@ -720,7 +724,8 @@ fn supported() -> bool {
+         // The updater probes this on a background thread at startup; the changelog asks while
+         // drawing each rollback row. Don't run codesign again on every scroll frame.
+         static RELEASE_SIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-        *RELEASE_SIGNED.get_or_init(|| app_bundle().is_some_and(|app| team(&app).is_some() && developer_id(&app)))
++        // 自用版: CI named the build, and its packages have the key alone to answer to.
++        *RELEASE_SIGNED.get_or_init(|| app_bundle().is_some_and(|app| patched::ON || team(&app).is_some() && developer_id(&app)))
+     }
+     #[cfg(target_os = "windows")]
+     { std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("unins000.exe").is_file())).unwrap_or(false) }
+@@ -734,7 +739,7 @@ fn supported() -> bool {
+ fn fetch_manifest() -> Result<Option<Manifest>, Error> {
+     if !supported() { return Err(Error::Unsupported) }
+     let m = read_manifest(platform().unwrap()).map_err(Error::Failed)?;
+-    Ok(newer(&m.version, env!("CARGO_PKG_VERSION")).then_some(m))
++    Ok(newer(&m.version, patched::VERSION).then_some(m))
+ }
+ 
+ /// The newest version on offer, validated, whichever it is.
+@@ -816,9 +821,9 @@ fn stage(m: &Manifest, download: bool) -> Result<PathBuf, String> {
+             // Quiet.app from 0.2.1 on; the zip keeps the old quiet.md.app so 0.2.0 and earlier still update.
+             let app = ["Quiet.app", "quiet.md.app"].map(|n| unpacked.join(n)).into_iter().find(|a| a.is_dir()).ok_or_else(|| failed("bundle"))?;
+             run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app)).map_err(|_| failed("codesign"))?;
+-            // Signed by the same team as this copy (unsigned only against unsigned, when testing).
++            // Signed by the same team as this copy (unsigned only against unsigned, when testing or 自用版).
+             let mine = app_bundle().and_then(|a| team(&a));
+-            if team(&app) != mine || mine.is_none() && override_url().is_none() { return Err(failed("team")) }
++            if team(&app) != mine || mine.is_none() && override_url().is_none() && !patched::ON { return Err(failed("team")) }
+             warm(&app.join("Contents/MacOS/quiet_md"));
+             Ok(app)
+         })();
+@@ -908,7 +913,7 @@ fn stage_package(m: &Manifest, dir: &Path, name: &str, key: &minisign_verify::Pu
+ /// download, no connection needed.
+ fn staged() -> Option<(Manifest, PathBuf)> {
+     let platform = platform()?;
+-    let m = newest_staged(&updates_dir(), env!("CARGO_PKG_VERSION"))?;
++    let m = newest_staged(&updates_dir(), patched::VERSION)?;
+     validate(&m, platform, override_url().is_some()).ok()?;
+     stage(&m, false).ok().map(|path| (m, path))
+ }
+@@ -924,7 +929,7 @@ fn newest_staged(root: &Path, current: &str) -> Option<Manifest> {
+ /// At launch: only the newest version later than this one stays; in it, and
+ /// everywhere, what a copy no longer running left (partial downloads, an
+ /// unpacked app) goes. A running copy's own files stay, whatever their version.
+-fn tidy() { tidy_in(&updates_dir(), env!("CARGO_PKG_VERSION"), alive) }
++fn tidy() { tidy_in(&updates_dir(), patched::VERSION, alive) }
+ 
+ fn tidy_in(root: &Path, current: &str, alive: impl Fn(u32) -> bool) {
+     let keep = newest_staged(root, current).map(|m| m.version);
+@@ -974,6 +979,7 @@ fn download_verified(m: &Manifest, name: &str, key: &minisign_verify::PublicKey,
+         let bytes = std::fs::read(part).map_err(|e| e.to_string())?;
+         match wrong(&bytes) { None => return Ok(()), Some(w) => what = w }
+     }
++    if patched::ON { return Err(format!("{} ({what})", crate::l10n::tr("更新包校验失败", "The update package failed verification"))) }
+     Err(format!("{} ({what})", crate::l10n::tr("下载到的安装包和预期不一致，可能是网络缓存造成的。可以到官网下载最新版直接安装。", "The downloaded update doesn't match what was expected, possibly because of a network cache. You can download the latest version from the website and install it directly.")))
+ }
+ 
