@@ -47,7 +47,8 @@ jobs:
           # 同一官方版本、同一份补丁只打一次；补丁改了，后缀就变，会重新打。
           name=$tag-p$(cat patches/*.patch | sha256sum | cut -c1-7)
           build=true
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "any(.[]; .tag_name == \"$name\")")" = true ]; then
+          # 看标签，不看发布：发布是草稿，只读权限看不到。
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$name" --jq "any(.[]; .ref == \"refs/tags/$name\")")" = true ]; then
             build=false; echo "$name 已经打过包" | tee -a "$GITHUB_STEP_SUMMARY"
           elif [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$(gh api "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" --jq "any(.[]; .title == \"打包失败：$name\")")" = true ]; then
             build=false; echo "$name 上次失败过，不自动重试；更新补丁或手动运行" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -59,7 +60,7 @@ jobs:
           TAG: ${{ steps.pick.outputs.tag }}
         run: ./apply.sh "$TAG" "$RUNNER_TEMP/quiet"
 
-  # 检查放在 Linux 上：私有仓库的 macOS 时间贵得多，这里过了才开始打包。
+  # 检查放在 Linux 上，这里过了才开始打包。
   check:
     name: ${{ matrix.what }}
     needs: plan
@@ -133,7 +134,7 @@ jobs:
 
   # 只有这一步能写仓库；上游的代码不在这里运行。
   publish:
-    name: 发布到本仓库
+    name: 存为草稿发布
     needs: [plan, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -153,8 +154,11 @@ jobs:
       - working-directory: dmg
         run: |
           sha256sum -c quiet-md-*.sha256
-          gh release create "$NAME" quiet-md-*.dmg quiet-md-*.sha256 --target "$GITHUB_SHA" --title "$NAME" \
+          # 仓库是公开的，安装包只给自己用：草稿只有能写这个仓库的人看得到。
+          gh release create "$NAME" quiet-md-*.dmg quiet-md-*.sha256 --draft --target "$GITHUB_SHA" --title "$NAME" \
             --notes "官方 [$TAG](https://github.com/s1dashu/quiet-md/releases/tag/$TAG) 加本仓库的补丁。Apple 芯片，未公证。"
+          # 草稿不会建标签；补上它，下次检查才知道这个组合打过了。
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$NAME" -f sha="$GITHUB_SHA" --silent
 
   report:
     name: 失败时开 issue

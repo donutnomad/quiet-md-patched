@@ -1,6 +1,8 @@
 # quiet-md-patched
 
-给 [Quiet](https://github.com/s1dashu/quiet-md) 官方版本套上自己的补丁，自动打成 Mac 安装包（Apple 芯片，macOS 13 以上）。仅供自用，请保持私有：「Quiet」名称、应用图标和 Nucleo 图标不在 MIT 许可内。
+给 [Quiet](https://github.com/s1dashu/quiet-md) 官方版本套上自己的补丁，自动打成 Mac 安装包（Apple 芯片，macOS 13 以上）。个人自用，不是官方项目。
+
+这里只公开补丁和打包流程，不提供安装包：「Quiet」名称、应用图标和 Nucleo 图标不在 MIT 许可内，所以打好的包存为草稿发布，只有仓库主人看得到，请不要点「Publish release」。补丁里引用的官方代码按 MIT 许可，见 `LICENSE-quiet-md`。
 
 ## 补丁
 
@@ -12,13 +14,13 @@
 
 ## 流程
 
-每天检查一次官方最新版（`.github/workflows/build.yml`）：试套补丁 → clippy 和单元测试 → 打包、自检 → 发布到 Releases。版本名是 `官方标签-p补丁哈希`，同一组合只打一次。任何一步失败都不发布，并开一个 issue。
+每天检查一次官方最新版（`.github/workflows/build.yml`）：试套补丁 → clippy 和单元测试 → 打包、自检 → 存为 Releases 里的草稿，并建同名标签。版本名是 `官方标签-p补丁哈希`，同一组合只打一次。任何一步失败都不发布，并开一个 issue。仓库 60 天没有动静时，GitHub 会停掉公开仓库的定时运行，到 Actions 页面重新启用即可。
 
 马上打包：`gh workflow run build.yml -R donutnomad/quiet-md-patched`，加 `-f tag=v0.2.19` 指定版本。
 
 ## 安装
 
-下载 Releases 里的 DMG，退出旧版，把 Quiet 拖进「应用程序」并替换。没有苹果公证，被拦下时到「系统设置 › 隐私与安全性」点「仍要打开」。这个版本不会自动更新，也不能用 Google 登录。
+登录后下载 Releases 里标着 Draft 的 DMG，退出旧版，把 Quiet 拖进「应用程序」并替换。没有苹果公证，被拦下时到「系统设置 › 隐私与安全性」点「仍要打开」。这个版本不会自动更新，也不能用 Google 登录。
 
 ## 更新补丁
 
