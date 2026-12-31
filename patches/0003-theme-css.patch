@@ -1,0 +1,16 @@
+diff --git a/src/settings.rs b/src/settings.rs
+index 27ae9e8e0f82a6f01983e128261d8550a9b76cd9..d4b2574b79b08b0ead79a88fca6c7bf5deddc905 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -163,9 +163,8 @@ impl Page {
+ /// sits by 关于, which says where updates stand.
+ pub(crate) const NAV: [Option<Page>; 10] = [Some(Page::General), Some(Page::Appearance), Some(Page::Editing), Some(Page::Agents), Some(Page::Shortcuts), Some(Page::Sync), Some(Page::Privacy), None, Some(Page::Changelog), Some(Page::About)];
+ 
+-/// 外观 › 主题 CSS (duplicate, edit, restore a theme's stylesheet): hidden in
+-/// this release while editing themes by hand settles.
+-pub(crate) const THEME_CSS: bool = false;
++/// 外观 › 主题 CSS (duplicate, edit, restore a theme's stylesheet).
++pub(crate) const THEME_CSS: bool = true;
+ 
+ /// Which family a font list picks: the note's text, its code (#495), what stands in for the
+ /// characters they lack (第二字体) or the interface's.

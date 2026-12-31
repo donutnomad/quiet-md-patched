@@ -6,6 +6,7 @@
 
 - `0001-code-block.patch`：代码块不再显示标题栏和「请输入代码块名称」，上下留白收紧，点进代码后工具栏才出现在块内右上角，指针移上去边框不变。
 - `0002-guides.optional.patch`：内置指南里对应的说明。套不上时跳过，不影响出包。
+- `0003-theme-css.patch`：打开官方隐藏的「设置 › 外观 › 主题 CSS」，可以复制、编辑、恢复主题。官方放开后删掉这份即可。
 - `BASE`：补丁所基于的官方版本。
 
 ## 流程
@@ -23,9 +24,10 @@
 ```sh
 ./apply.sh <新标签> /tmp/quiet     # 看哪里冲突
 # 在 /tmp/quiet 里解决冲突后，把还没轮到的补丁也套上：
-git -C /tmp/quiet add -A && git -C /tmp/quiet apply --3way "$PWD/patches/0002-guides.optional.patch"
+git -C /tmp/quiet add -A && git -C /tmp/quiet apply --3way "$PWD/patches/<补丁>"
 # 再重新生成：
-git -C /tmp/quiet diff --binary --full-index <新标签> -- src > patches/0001-code-block.patch
+git -C /tmp/quiet diff --binary --full-index <新标签> -- src ':!src/settings.rs' > patches/0001-code-block.patch
+git -C /tmp/quiet diff --binary --full-index <新标签> -- src/settings.rs > patches/0003-theme-css.patch
 git -C /tmp/quiet diff --binary --full-index <新标签> -- shared-mock > patches/0002-guides.optional.patch
 echo <新标签> > patches/BASE
 ```
