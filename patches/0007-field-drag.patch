@@ -1,0 +1,140 @@
+diff --git a/src/input.rs b/src/input.rs
+index 161dfc46688c9db1b808e14d0fc36e76323a0ce0..68c818a10abd63cc5edbab7c664b0c678c6da3bd 100644
+--- a/src/input.rs
++++ b/src/input.rs
+@@ -135,6 +135,8 @@ pub struct TextField {
+     /// 平滑光标 (#806): the caret on its way, as the page's (caret_glide.rs).
+     glide: crate::rich_text::caret_glide::CaretGlide,
+     selecting: bool,
++    /// Where that drag is while past the field's left or right edge, and what scrolls it along (`drag`).
++    past: Option<(Point<Pixels>, Task<()>)>,
+     /// Typing hides the mouse pointer until it moves (see the editor's).
+     pointer_hidden: bool,
+     /// Horizontal scroll of a single-line field, shared with its text element.
+@@ -234,6 +236,7 @@ impl TextField {
+             caret_color: None,
+             glide: Default::default(),
+             selecting: false,
++            past: None,
+             pointer_hidden: false,
+             scroll: Rc::new(Cell::new(px(0.))),
+             history: History::default(),
+@@ -728,15 +731,26 @@ impl TextField {
+         Some(deferred(anchored().position(point(b.left(), b.top() - px(14.))).anchor(Anchor::BottomLeft).snap_to_window_with_margin(crate::design::menu::margin()).child(tb)).with_priority(crate::design::layer::MENU).into_any_element())
+     }
+ 
+-    fn on_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+-        if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
+-            let i = self.index_for(ev.position);
+-            self.select_to(i, cx);
+-        }
++    /// The pointer moved with the button down since a press in the field, over the field or not: a drag past its edge
++    /// goes on selecting, and held still there a line longer than its field scrolls along.
++    fn drag(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
++        self.select_at(p, cx);
++        let past = !self.multiline && !self.wrap && self.bounds.get().is_some_and(|b| p.x < b.left() || p.x > b.right());
++        self.past = past.then(|| (p, self.past.take().map_or_else(|| cx.spawn(async move |this, cx| loop {
++            cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
++            if this.update(cx, |f, cx| if let Some(p) = f.past.as_ref().map(|d| d.0) { f.select_at(p, cx) }).is_err() { break }
++        }), |d| d.1)));
++    }
++
++    fn select_at(&mut self, mut p: Point<Pixels>, cx: &mut Context<Self>) {
++        // one line: how far above or below it the pointer is says nothing
++        if !self.multiline && !self.wrap && let Some(l) = self.cache.borrow().get(&self.id) { p.y = l.position_for(0).y + l.line_height / 2. }
++        let i = self.index_for(p);
++        if i != self.cursor() { self.select_to(i, cx) }
+     }
+ 
+     fn on_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+-        self.selecting = false;
++        (self.selecting, self.past) = (false, None);
+         if std::mem::take(&mut self.held) { cx.notify() }
+     }
+ 
+@@ -926,6 +940,7 @@ impl Render for TextField {
+         let entity = cx.entity();
+         let focus = self.focus.clone();
+         let pointer_hidden = self.pointer_hidden;
++        let selecting = self.selecting;
+         let bounds = self.bounds.clone();
+         let wanted = crate::design::touch() && focused && self.touch_menu;
+         // the system's edit menu where there is one (moved along each frame), else one drawn here
+@@ -980,7 +995,6 @@ impl Render for TextField {
+             .on_action(cx.listener(Self::tab))
+             .on_action(cx.listener(Self::shift_tab))
+             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
+-            .on_mouse_move(cx.listener(Self::on_move))
+             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
+             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_up))
+             .when(menu.is_some(), |d| d.on_mouse_down_out(cx.listener(|f, _: &MouseDownEvent, _, cx| { f.touch_menu = false; cx.notify() })))
+@@ -1002,6 +1016,14 @@ impl Render for TextField {
+                                 cx.stop_propagation();
+                             });
+                         }
++                        if selecting {
++                            // (the field's own listener would hear the pointer only while it is over the field)
++                            let e = entity.clone();
++                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
++                                if phase != DispatchPhase::Capture { return }
++                                e.update(cx, |f, cx| if ev.pressed_button == Some(MouseButton::Left) { f.drag(ev.position, cx) } else { (f.selecting, f.past) = (false, None) });
++                            });
++                        }
+                         if pointer_hidden {
+                             crate::devtools::hide_cursor(cx);
+                             let e = entity.clone();
+@@ -1066,6 +1088,7 @@ pub(crate) fn text_in<B: ParentElement + InteractiveElement + Styled>(e: &Entity
+ mod tests {
+     // (`test` here is GPUI's, through the glob)
+     use super::*;
++    use core::prelude::v1::test;
+ 
+     /// ⌥⌫ in a rename field takes the word before the caret (#802), ⌥⌦ the one after; a password
+     /// field's dots go whole.
+@@ -1079,6 +1102,46 @@ mod tests {
+         assert_eq!(word_end("", 0, false, false), 0);
+     }
+ 
++    struct Holder(Entity<TextField>);
++    impl Render for Holder {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div().size_full().pl(px(200.)).pt(px(100.)).child(div().w(px(160.)).h(px(24.)).child(self.0.clone())) }
++    }
++
++    /// A drag that leaves the field goes on selecting, and held still outside it scrolls a long line to its end.
++    #[gpui::test]
++    fn a_drag_past_the_edge_goes_on_selecting(cx: &mut TestAppContext) {
++        let text = "https://www.bilibili.com/video/BV1s52gziE71?p=1&share_source=copy_web";
++        let (b, cx) = cx.add_window_view(|_, cx| Holder(cx.new(|cx| TextField::new("", cx))));
++        let f = b.read_with(cx, |b, _| b.0.clone());
++        f.update(cx, |f, cx| f.set_text(text, cx));
++        cx.run_until_parked();
++        // (the recorded bounds hang a line below the text)
++        let r = f.read_with(cx, |f, _| { let b = f.bounds.get().unwrap(); let l = f.cache.borrow(); let l = &l[&f.id]; Bounds::new(point(b.left(), l.position_for(0).y), size(b.size.width, l.line_height)) });
++        let (held, none) = (Some(MouseButton::Left), Modifiers::default());
++        let tick = |cx: &mut VisualTestContext, n: usize| for _ in 0..n { cx.executor().advance_clock(std::time::Duration::from_millis(50)); cx.run_until_parked(); };
++        for (out, whole) in [(point(r.left() - px(30.), r.center().y + px(40.)), 0), (point(r.right() + px(30.), r.top() - px(60.)), text.len())] {
++            f.update(cx, |f, cx| { f.sel = 30..30; cx.notify() });
++            cx.run_until_parked();
++            cx.simulate_mouse_down(r.center(), MouseButton::Left, none);
++            cx.run_until_parked();
++            let from = f.read_with(cx, |f, _| f.cursor());
++            cx.simulate_mouse_move(out, held, none);
++            cx.run_until_parked();
++            assert_ne!(f.read_with(cx, |f, _| f.cursor()), from, "the edge stopped it");
++            tick(cx, 60);
++            assert_eq!(f.read_with(cx, |f, _| f.cursor()), whole);
++            assert_eq!(f.read_with(cx, |f, _| if f.reversed { f.sel.end } else { f.sel.start }), from);
++            cx.simulate_mouse_up(out, MouseButton::Left, none);
++            tick(cx, 2);
++            assert!(f.read_with(cx, |f, _| !f.selecting && f.past.is_none()));
++            // let go: the pointer selects no more
++            let sel = f.read_with(cx, |f, _| f.sel.clone());
++            cx.simulate_mouse_move(r.center() + point(px(0.), px(50.)), None, none);
++            tick(cx, 2);
++            assert_eq!(f.read_with(cx, |f, _| f.sel.clone()), sel);
++        }
++    }
++
+     fn at(text: &str) -> Snapshot { Snapshot { text: text.into(), sel: text.len()..text.len(), reversed: false } }
+ 
+     /// Typing is one step until the caret moves or something else changes the text; undo and redo

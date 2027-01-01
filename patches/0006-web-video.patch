@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/docxml.rs b/crates/core/src/docxml.rs
-index 01ba89b63f07de8b01a2d391f7bddb154205fa80..cb16fb002a820fd0547c57cc9a50453ef6c12810 100644
+index 054e6d535b9c60eae6d290e53cc0d8c96df7661b..8f60bb4b2838a69568dd9a0b85e961c9ca448190 100644
 --- a/crates/core/src/docxml.rs
 +++ b/crates/core/src/docxml.rs
 @@ -309,7 +309,7 @@ pub(crate) fn is_block_tag(name: &str) -> bool {
@@ -12,10 +12,10 @@ index 01ba89b63f07de8b01a2d391f7bddb154205fa80..cb16fb002a820fd0547c57cc9a50453e
  }
  
 diff --git a/crates/core/src/editor/fuzz_tests.rs b/crates/core/src/editor/fuzz_tests.rs
-index 851c3a9387da7b0d2ffc45b5d62359df2a2dd096..29baaff1fb3e30845556d9fffd7cfc9090885840 100644
+index cb84b47e88085063a88bb88a587053b86a303416..95f21e0535b6b7c292e364064c2726fcc421a9fa 100644
 --- a/crates/core/src/editor/fuzz_tests.rs
 +++ b/crates/core/src/editor/fuzz_tests.rs
-@@ -484,7 +484,17 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
+@@ -494,7 +494,17 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
  fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
      let us = c.units();
      let any = |rng: &mut Rng| rng.pick(&us).id;
@@ -295,14 +295,14 @@ index 490eda70f7aa6616c2f0adf3b29d723a4c771a50..1d9a74845a16d8e984932fcadd0f0334
              self.html_leave = None;
              if self.html_hover != Some(id) { self.html_hover = Some(id); cx.notify(); }
 diff --git a/src/editor/link.rs b/src/editor/link.rs
-index 9ebed589de1f261a64d7f88bafd5fbf7a5f99ef1..f83179e9247cbaa1fcb8b997652a2f813b78715e 100644
+index a1cc04adba3f5156fe58f6e7a7e036cb1b13bad1..c1d2cdb382b426347938585b1b13f850c06fa7f7 100644
 --- a/src/editor/link.rs
 +++ b/src/editor/link.rs
 @@ -155,6 +155,7 @@ impl Editor {
          let text = t.text[range.clone()].to_string();
          let link = link_at(t, range.start).filter(|(r, _)| r.end >= range.end).map(|(_, l)| l).unwrap_or_default();
          self.hide_link_card(cx);
-+        self.videos.asking = false;
++        self.asks.panel = None;
          self.link_ui.orig = (text.clone(), link.clone());
          // 13pt inputs (the fields are made with the 14pt default).
          for f in [&self.link_text_field, &self.link_field] {
@@ -310,7 +310,7 @@ index 9ebed589de1f261a64d7f88bafd5fbf7a5f99ef1..f83179e9247cbaa1fcb8b997652a2f81
  
      pub(super) fn submit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
          let Some(Menu::Link { block, range, only_link }) = self.menu.clone() else { return };
-+        if self.videos.asking { return self.submit_video(block, window, cx) }
++        if let Some(kind) = self.asks.panel { return self.submit_address(kind, block, window, cx) }
          let link = self.link_field.read(cx).text.trim().to_string();
          let file = self.keeps_file_link(&link);
          let anchor = is_anchor_input(&link);
@@ -319,23 +319,23 @@ index 9ebed589de1f261a64d7f88bafd5fbf7a5f99ef1..f83179e9247cbaa1fcb8b997652a2f81
          });
          // 本地文件…: a file or folder on this computer, picked (#581).
 -        let pick = crate::external_link::opens_paths().then(|| div().px(px(16.)).pb(px(12.)).mt(px(-6.)).flex()
-+        let pick = (crate::external_link::opens_paths() && !self.videos.asking).then(|| div().px(px(16.)).pb(px(12.)).mt(px(-6.)).flex()
++        let pick = (crate::external_link::opens_paths() && self.asks.panel.is_none()).then(|| div().px(px(16.)).pb(px(12.)).mt(px(-6.)).flex()
              .child(Button::ghost("link-pick").sized(ButtonSize::Sm).icon("folder").label(crate::l10n::tr("本地文件…", "Local File…"))
                  .tip_above(crate::l10n::tr("选择文件或文件夹", "Choose a file or folder"), None)
                  .on_click(cx.listener(|e, _, window, cx| e.pick_local_link(window, cx)))));
-@@ -590,6 +592,7 @@ impl Editor {
+@@ -589,6 +591,7 @@ impl Editor {
          let more = self.link_ui.more;
          let submenu = more.then(|| {
              let u = url.clone();
-+            let video = (!self.read_only && !self.markdown && self.card.is_none()).then(|| fdl_core::web_video::pasted(&url)).flatten().map(|u| (lr.0, u));
++            let other = super::paste_ask::Kind::of(&url).filter(|(_, k)| !self.read_only && k.fits(self)).map(|(u, k)| (lr.0, u, k));
              // A file or folder on this computer: where it is, too.
              let here = crate::external_link::local_path(&url).filter(|_| crate::local_files::can_reveal() && !cfg!(target_os = "ios"));
              Popover::new("link-card-more")
-@@ -605,6 +608,7 @@ impl Editor {
+@@ -604,6 +607,7 @@ impl Editor {
                      e.link_ui.more = false;
                      e.toast_kind(ToastKind::Success, crate::l10n::text("链接已复制到剪贴板"), cx);
                  })))
-+                .when_some(video, |m, (b, u)| m.child(menu_item("lc-video", "eye-open", crate::l10n::tr("转为视频", "Show as video")).on_click(cx.listener(move |e, _, window, cx| e.show_video(b, &u, window, cx)))))
++                .when_some(other, |m, (b, u, k)| m.child(k.item().on_click(cx.listener(move |e, _, window, cx| { e.hide_link_card(cx); e.turn_link(k, b, &u, window, cx) }))))
                  .when_some(here, |m, p| m.child(menu_item("lc-reveal", "folder", crate::local_files::show_in_files()).on_click(cx.listener(move |e, _, _, cx| {
                      e.link_ui.more = false;
                      if !p.exists() { e.toast_kind(ToastKind::Error, crate::l10n::tr("文件已移走或删除", "The file was moved or deleted"), cx) }
@@ -414,19 +414,20 @@ index 3a6318adfed829758c10b9f921831ac9c64e526b..08884a29cdaac77feeeb17e7edc47bc3
          assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
          let r = filter_slash("list");
 diff --git a/src/editor/mod.rs b/src/editor/mod.rs
-index 7b6336a6d030e0c637a13b8fc1f680ed1527bb50..272264df54d5544243ab99a46d8298cae6cc4265 100644
+index 7b6336a6d030e0c637a13b8fc1f680ed1527bb50..5a3eed655df79b486e640ac85cf78cbcde1d3d87 100644
 --- a/src/editor/mod.rs
 +++ b/src/editor/mod.rs
-@@ -62,6 +62,7 @@ pub use fdl_core::editor::table_ops;
+@@ -62,6 +62,8 @@ pub use fdl_core::editor::table_ops;
  mod toc;
  pub(crate) mod touch;
  pub mod view;
++mod paste_ask;
 +mod web_video;
  
  /// What an editor asks of the window it is in, which it doesn't hold (`app::editor_host`, given
  /// at the start): a board's link out followed there, and the document the window shows.
 diff --git a/src/editor/overlays.rs b/src/editor/overlays.rs
-index bdd681b36b6add942deea74a589ea6078aacec6d..f00d6462add990d7b582d5c0c86a84baf508b89a 100644
+index bdd681b36b6add942deea74a589ea6078aacec6d..1dab67bc009e4e27e2e623909f29ab9544e1185f 100644
 --- a/src/editor/overlays.rs
 +++ b/src/editor/overlays.rs
 @@ -128,6 +128,7 @@ pub fn kind_icon(k: &BlockKind) -> &'static str {
@@ -445,7 +446,15 @@ index bdd681b36b6add942deea74a589ea6078aacec6d..f00d6462add990d7b582d5c0c86a84ba
          BlockKind::Raw { .. } => menus::NEUTRAL,
          BlockKind::Countdown(_) => menus::ORANGE,
          BlockKind::Board(_) => menus::GREEN,
-@@ -447,6 +449,7 @@ impl Editor {
+@@ -439,6 +441,7 @@ impl Editor {
+         // After the handle menu: 在下方添加's panel sits on top of it.
+         out.extend(self.slash_menu(window, cx));
+         out.extend(self.mention_panel(window, cx));
++        out.extend(self.ask_menu(window, cx));
+         out.extend(self.callout_bar(cx));
+         out.extend(self.brush_pointer(window));
+         if let Some(t) = self.toolbar(window, cx) {
+@@ -447,6 +450,7 @@ impl Editor {
          out.extend(self.table_toolbar(window, cx));
          out.extend(self.image_toolbar(window, cx));
          out.extend(self.file_toolbar(window, cx));
@@ -453,11 +462,207 @@ index bdd681b36b6add942deea74a589ea6078aacec6d..f00d6462add990d7b582d5c0c86a84ba
          out.extend(self.link_card(window, cx));
          out.extend(self.link_held(window, cx));
          out.extend(self.comment_peek(cx));
+diff --git a/src/editor/paste_ask.rs b/src/editor/paste_ask.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b270d089c565fddf2cfeb17d7cd46672ff6aa4d
+--- /dev/null
++++ b/src/editor/paste_ask.rs
+@@ -0,0 +1,190 @@
++//! A link pasted alone on an empty line stays a link, and asks what else it could be: 保留链接, or the video it is
++//! the address of (web_video.rs). Nothing is loaded before the other is chosen: typing on, Enter, Esc or a press
++//! elsewhere keeps the link; ↓ then Enter, or a click, takes the other.
++use super::{core::{EditKind, Pos, Selection}, overlays::at, view::{Editor, ListKey}};
++use crate::design::{MenuItem, Popover};
++use crate::editor_ui::ToastKind;
++use crate::l10n::tr;
++use crate::model::{BlockId, BlockKind, Marks};
++use fdl_core::web_video;
++use gpui::*;
++
++/// What a link can be besides a link.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Kind { Video }
++
++impl Kind {
++    /// What `text` is the address of, alone in what was pasted or typed: the address as kept, and its kind.
++    pub(super) fn of(text: &str) -> Option<(String, Kind)> { web_video::pasted(text).map(|u| (u, Kind::Video)) }
++
++    /// Whether this page can keep it.
++    pub(super) fn fits(self, e: &Editor) -> bool {
++        match self { Kind::Video => cfg!(target_os = "macos") && !e.markdown && e.card.is_none() }
++    }
++
++    fn row(self) -> (&'static str, &'static str) {
++        match self { Kind::Video => ("circle-play", tr("显示为视频", "Show as video")) }
++    }
++
++    /// Its row in a link's 更多.
++    pub(super) fn item(self) -> MenuItem {
++        match self { Kind::Video => MenuItem::new("lc-video").icon("eye-open").label(tr("转为视频", "Show as video")) }
++    }
++
++    /// Said of an address the link panel can't take.
++    fn wants(self) -> &'static str {
++        match self { Kind::Video => tr("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", "Works with video links from YouTube, Bilibili, Tencent Video and Vimeo") }
++    }
++}
++
++#[derive(Clone)]
++pub struct Ask { block: BlockId, url: String, kind: Kind, /** ↓ is on the second row. */ other: bool }
++
++#[derive(Default)]
++pub struct Asks {
++    /// The question under a link just pasted.
++    now: Option<Ask>,
++    /// The link panel is open for an address of this kind (「/」 › 网页视频).
++    pub(super) panel: Option<Kind>,
++}
++
++impl Editor {
++    /// ⌘V of such an address on an empty line: the link, and the question under it.
++    pub(super) fn paste_asking(&mut self, text: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> bool {
++        if self.core.in_block_mode() || !self.core.sel.is_collapsed() { return false }
++        let id = self.core.sel.head.block;
++        if !self.core.block(id).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty()) || self.core.cell_of(id).is_some() { return false }
++        let Some((url, kind)) = text.and_then(Kind::of).filter(|(_, k)| k.fits(self)) else { return false };
++        self.core.checkpoint(EditKind::Other);
++        if let Some(t) = self.core.text_mut(id) { t.push(&url, Marks { link: Some(url.clone()), ..Default::default() }) }
++        self.core.break_coalescing();
++        self.core.sel = Selection::caret(Pos::new(id, url.len()));
++        self.slash = None;
++        self.changed(window, cx);
++        self.asks.now = Some(Ask { block: id, url, kind, other: false });
++        true
++    }
++
++    /// The question while it stands: the link as pasted, the caret still after it.
++    pub(super) fn asking(&self) -> Option<&Ask> {
++        let a = self.asks.now.as_ref()?;
++        let here = self.core.sel == Selection::caret(Pos::new(a.block, a.url.len())) && !self.core.in_block_mode() && self.marked.is_none();
++        (here && !self.read_only && self.menu.is_none() && self.core.text_of(a.block).is_some_and(|t| t.text == a.url)).then_some(a)
++    }
++
++    pub(super) fn stop_asking(&mut self) { self.asks.now = None }
++
++    /// The keys of its two rows; false: the key is the page's (Enter right after the paste, a new line).
++    pub(super) fn ask_key(&mut self, key: &ListKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
++        let Some(other) = self.asking().map(|a| a.other) else { self.asks.now = None; return false };
++        cx.notify();
++        match key {
++            ListKey::Up | ListKey::Down => if let Some(a) = &mut self.asks.now { a.other = !other },
++            ListKey::Enter if other => self.take_ask(window, cx),
++            _ => { self.asks.now = None; return false }
++        }
++        true
++    }
++
++    fn take_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let Some(a) = self.asking().cloned() else { return };
++        self.asks.now = None;
++        self.turn_link(a.kind, a.block, &a.url, window, cx);
++    }
++
++    /// 「/」 › 网页视频: the link panel, for the address alone.
++    pub(super) fn ask_address(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
++        let h = self.core.sel.head;
++        self.open_link_panel(h.block, h.offset..h.offset, true, window, cx);
++        self.asks.panel = Some(kind);
++    }
++
++    pub(super) fn submit_address(&mut self, kind: Kind, block: BlockId, window: &mut Window, cx: &mut Context<Self>) {
++        let typed = self.link_field.read(cx).text.trim().to_string();
++        let Some((url, _)) = Kind::of(&typed).or_else(|| Kind::of(&format!("https://{typed}"))).filter(|(_, k)| *k == kind) else { return self.toast_kind(ToastKind::Info, kind.wants(), cx) };
++        self.close_link_panel(window, cx);
++        self.turn_link(kind, block, &url, window, cx);
++    }
++
++    /// The link `url` in `block`, made what it is the address of.
++    pub(super) fn turn_link(&mut self, kind: Kind, block: BlockId, url: &str, window: &mut Window, cx: &mut Context<Self>) {
++        match kind { Kind::Video => self.show_video(block, url, window, cx) }
++    }
++
++    pub(super) fn ask_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
++        let a = self.asking().filter(|_| self.focus.is_focused(window))?;
++        let (p, lh) = self.point_of(Pos::new(a.block, 0))?;
++        let (icon, label) = a.kind.row();
++        // Not lit by the pointer resting there: Enter after a paste is a new line, unless ↓ said otherwise.
++        let row = |other: bool, icon: &'static str, label: &'static str| MenuItem::new(if other { "ask-other" } else { "ask-link" }).editor_icon(icon).label(label).selected(other && a.other)
++            .on_mouse_down(MouseButton::Left, cx.listener(move |e, _: &MouseDownEvent, window, cx| {
++                cx.stop_propagation();
++                window.prevent_default();
++                if other { e.take_ask(window, cx) } else { e.asks.now = None }
++                cx.notify();
++            }));
++        let el = Popover::new("paste-ask").menu().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
++            .child(row(false, "link", tr("保留链接", "Keep the link"))).child(row(true, icon, label));
++        let below = point(p.x, p.y + lh + px(4.));
++        let room = f32::from(window.viewport_size().height) - f32::from(below.y) > 90.;
++        Some(if room { at(self.rel(below), Anchor::TopLeft, el) } else { at(self.rel(point(p.x, p.y - px(4.))), Anchor::BottomLeft, el) })
++    }
++}
++
++#[cfg(all(test, target_os = "macos"))]
++mod tests {
++    use super::*;
++    // (`gpui::test` writes `#[test]`, which the glob would make GPUI's own)
++    use core::prelude::v1::test;
++    const VIDEO: &str = "https://youtu.be/aqz-KE-bpKQ";
++
++    fn open(cx: &mut TestAppContext) -> (Entity<Editor>, &mut VisualTestContext) {
++        let doc = crate::docxml::parse("<title>T</title><p>字</p><p></p>").unwrap();
++        let (e, cx) = cx.add_window_view(|window, cx| Editor::new(doc, 0, None, window, cx));
++        cx.update(|window, cx| window.focus(&e.read(cx).focus.clone(), cx));
++        (e, cx)
++    }
++
++    /// The link is pasted and nothing else done; Enter and typing are the page's and end the question, ↓ and then
++    /// Enter answer it.
++    #[gpui::test]
++    fn only_down_and_enter_take_the_other(cx: &mut TestAppContext) {
++        let (e, cx) = open(cx);
++        let paste = |e: &mut Editor, i: usize, text: &str, window: &mut Window, cx: &mut Context<Editor>| { let b = e.core.doc.blocks[i].id; e.core.sel = Selection::caret(Pos::new(b, e.core.text_of(b).unwrap().len())); e.paste_asking(Some(text), window, cx) };
++        e.update_in(cx, |e, window, cx| {
++            assert!(!paste(e, 0, VIDEO, window, cx), "after words it is a plain paste");
++            assert!(!paste(e, 1, "https://example.com", window, cx));
++            assert!(!paste(e, 1, &format!("{VIDEO} {VIDEO}"), window, cx));
++            assert!(paste(e, 1, VIDEO, window, cx));
++            let t = &e.core.doc.blocks[1].text;
++            assert_eq!((t.text.as_str(), t.runs[0].marks.link.as_deref()), (VIDEO, Some(VIDEO)));
++            assert!(e.asking().is_some_and(|a| a.kind == Kind::Video && !a.other));
++            // Enter at once: the page's own
++            assert!(!e.ask_key(&ListKey::Enter, window, cx));
++            assert!(e.asking().is_none());
++            e.core.undo();
++            assert!(paste(e, 1, VIDEO, window, cx));
++            assert!(e.ask_key(&ListKey::Down, window, cx) && e.asking().unwrap().other);
++            assert!(e.ask_key(&ListKey::Down, window, cx) && !e.asking().unwrap().other);
++            // the caret gone from behind the link: no question
++            let first = e.core.doc.blocks[0].id;
++            e.core.sel = Selection::caret(Pos::new(first, 0));
++            assert!(e.asking().is_none() && !e.ask_key(&ListKey::Down, window, cx));
++        });
++    }
++
++    #[gpui::test]
++    fn a_video_is_one_when_asked_for(cx: &mut TestAppContext) {
++        let (e, cx) = open(cx);
++        e.update_in(cx, |e, window, cx| {
++            let b = e.core.doc.blocks[1].id;
++            e.core.sel = Selection::caret(Pos::new(b, 0));
++            assert!(e.paste_asking(Some("https://youtu.be/aqz-KE-bpKQ"), window, cx));
++            assert!(web_video::address(&e.core.doc.blocks[1].kind).is_none());
++            assert!(e.ask_key(&ListKey::Down, window, cx) && e.ask_key(&ListKey::Enter, window, cx));
++            assert!(web_video::address(&e.core.doc.blocks[1].kind).is_some() && e.asking().is_none());
++            e.core.undo();
++            assert_eq!(e.core.doc.blocks[1].text.text, "https://youtu.be/aqz-KE-bpKQ");
++        });
++    }
++}
 diff --git a/src/editor/render.rs b/src/editor/render.rs
-index fa338e1a8e975024c9d9429806a27d2561d4e746..83f29394b790d27aa0f8c336c6a5f397c801473d 100644
+index e9ebf75eb30ae057e03ae922dd48f1a1d4db3d52..087916626568232459060d7880d1349fc4059ab1 100644
 --- a/src/editor/render.rs
 +++ b/src/editor/render.rs
-@@ -703,6 +703,7 @@ impl R<'_> {
+@@ -708,6 +708,7 @@ impl R<'_> {
              BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
              BlockKind::Grid => self.grid(b, env, cx),
              BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
@@ -465,7 +670,7 @@ index fa338e1a8e975024c9d9429806a27d2561d4e746..83f29394b790d27aa0f8c336c6a5f397
              BlockKind::Raw { tag, .. } => div()
                  .px(px(12.))
                  .py(px(8.))
-@@ -2514,6 +2515,7 @@ impl Editor {
+@@ -2539,6 +2540,7 @@ impl Editor {
          let t0 = web_time::Instant::now();
          if self.html_focus.as_ref().is_some_and(|f| !f.is_focused(window)) { self.html_focus = None; }
          if let Some(page) = self.html_page(window, cx) { return page }
@@ -473,7 +678,7 @@ index fa338e1a8e975024c9d9429806a27d2561d4e746..83f29394b790d27aa0f8c336c6a5f397
          #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
          if let Some(page) = self.pdf_page(window, cx) { return page }
          #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-@@ -2748,6 +2750,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
+@@ -2775,6 +2777,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
              BlockKind::Table(t) => self.table(b, t, env.root, env.width, cx),
              BlockKind::Grid => self.grid(b, env, cx),
              BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
@@ -482,75 +687,104 @@ index fa338e1a8e975024c9d9429806a27d2561d4e746..83f29394b790d27aa0f8c336c6a5f397
                  .px(px(12.))
                  .py(px(8.))
 diff --git a/src/editor/view.rs b/src/editor/view.rs
-index 86beca27800a0e1acf28d71dea445218a792e870..8536b7e30ba3b1bd86b77ac0942d8c6ca8238483 100644
+index 715659267ff801bc219a0c126698e15e2fe77352..79c68708cf01be8b9b336210dc3b90d4e93ab906 100644
 --- a/src/editor/view.rs
 +++ b/src/editor/view.rs
-@@ -452,6 +452,7 @@ pub struct Editor {
+@@ -453,6 +453,8 @@ pub struct Editor {
      pub html_code: Option<Entity<Editor>>,
      pub(super) source_index: Option<Box<super::html_preview::Source>>,
      pub(super) html_views: super::html_preview::Views,
++    pub(super) asks: super::paste_ask::Asks,
 +    pub(super) videos: super::web_video::VideoUi,
      pub(super) html_hover: Option<BlockId>,
      pub(super) html_armed: Option<BlockId>,
      pub(super) html_leave: Option<Task<()>>,
-@@ -897,6 +898,7 @@ impl Editor {
+@@ -899,6 +901,8 @@ impl Editor {
              html_code: None,
              source_index: None,
              html_views: Default::default(),
++            asks: Default::default(),
 +            videos: Default::default(),
              html_hover: None,
              html_armed: None,
              html_leave: None,
-@@ -1105,6 +1107,7 @@ impl Editor {
+@@ -1107,6 +1111,8 @@ impl Editor {
      }
  
      fn changed_with_scroll(&mut self, intent: ScrollIntent, window: &mut Window, cx: &mut Context<Self>) {
 +        self.videos.on = None;
++        self.stop_asking();
          if !self.core.extra.is_empty() && !self.multi_allowed() { self.core.extra.clear(); }
          let reveal = intent == ScrollIntent::RevealCaret;
          // `$x$` typed delimiters first turns into an equation once the caret leaves it.
-@@ -1625,6 +1628,7 @@ impl Editor {
+@@ -1381,6 +1387,7 @@ impl Editor {
+                 }
+             };
+         }
++        if self.asking().is_some() { return self.ask_key(&key, window, cx) }
+         let add = matches!(self.menu, Some(Menu::Add { .. }));
+         if self.slash.is_none() && !add {
+             return false;
+@@ -1629,6 +1636,7 @@ impl Editor {
                  self.core.sel = Selection::caret(Pos::new(p, 0));
                  self.core.select_block(id);
              }
-+            SlashKind::WebVideo => self.ask_video(window, cx),
++            SlashKind::WebVideo => self.ask_address(super::paste_ask::Kind::Video, window, cx),
              SlashKind::Countdown => {
                  let nid = self.core.insert_block(Block::new(BlockKind::Countdown(Default::default()), RichText::default()));
                  let p = self.core.ensure_paragraph_after(nid);
-@@ -3003,6 +3007,7 @@ impl Editor {
+@@ -2765,6 +2773,7 @@ impl Editor {
+             return self.cancel_crop(cx);
+         }
+         if self.drop_brush(cx) { return }
++        if self.asking().is_some() { self.stop_asking(); return cx.notify() }
+         if self.mention.is_some() {
+             self.mention = None;
+         } else if self.slash.is_some() || self.menu.is_some() {
+@@ -3008,6 +3017,7 @@ impl Editor {
              self.slash = None;
              return self.changed(window, cx);
          }
-+        if !plain && !prefs.paste_plain && text_clip && meta.is_none() && self.paste_video(text.as_deref(), window, cx) { return }
++        if !plain && !prefs.paste_plain && text_clip && meta.is_none() && self.paste_asking(text.as_deref(), window, cx) { return }
          // A picture file copied in the Finder comes with a bitmap too (its icon, a small thumbnail):
          // the file itself wins while it can be read; WeChat's, out of reach, still gives its bitmap
          // (#450, from Acaibird's patch).
-@@ -3529,6 +3534,7 @@ impl Editor {
+@@ -3534,6 +3544,8 @@ impl Editor {
              && cfg!(target_os = "macos") && matches!(self.core.kind_of(id), Some(BlockKind::Html(s)) if !s.source.is_empty() && s.view.embeds_page())) {
              return
          }
 +        self.videos.on = None;
++        self.stop_asking();
          self.html_armed = None;
          self.restore_multi_ime();
          if self.start_multi(ev, window, cx) { return }
+@@ -4278,7 +4290,7 @@ impl Editor {
+ }
+ 
+ #[derive(Clone, Copy)]
+-enum ListKey {
++pub(super) enum ListKey {
+     Up,
+     Down,
+     /// ← / →: step through the icon grid; elsewhere they close the menu.
 diff --git a/src/editor/web_video.rs b/src/editor/web_video.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e4f64291c3cd4969c63981d0ae1d5affed202c1
+index 0000000000000000000000000000000000000000..e03d7b11c9601b44b0035d7b8a5f237633189f00
 --- /dev/null
 +++ b/src/editor/web_video.rs
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,342 @@
 +//! 网页视频: the player of a video on another site, in the page (`fdl_core::web_video`: which sites, and how the
-+//! block is kept). Its address pasted on an empty line becomes one (⌘Z: the link again), as do 「/」 › 网页视频 and a
-+//! link's 更多 › 转为视频. The site's player page is loaded as it is, with nothing put into it, in a WebKit view of
++//! block is kept). Its address pasted on an empty line becomes one when asked to (paste_ask.rs; ⌘Z: the link again),
++//! as do 「/」 › 网页视频 and a link's 更多 › 转为视频. The site's player page is loaded as it is, with nothing put into it, in a WebKit view of
 +//! its own that keeps no cookies. It goes on playing while the note is scrolled or written in, and goes with the
 +//! note. With 自动下载网络图片 off it loads only once clicked, as a picture does. Off macOS, and where a page is only pictured (版本历史, a dragged block), a still card.
-+use super::{core::{EditKind, Pos, Selection}, overlays::{Probe, at}, render::{Env, R}, view::{BlockAct, Editor}};
++use super::{overlays::{Probe, at}, render::{Env, R}, view::{BlockAct, Editor}};
 +use crate::design::{Button, ButtonGroupSeparator, ButtonSize, Toolbar};
 +use crate::design::toolbar::{TOOLBAR_H, toolbar_layout, w as tw};
 +use crate::editor_theme::Theme;
-+use crate::editor_ui::{TipExt, ToastKind};
++use crate::editor_ui::TipExt;
 +use crate::l10n::tr;
-+use crate::model::{Block, BlockId, BlockKind, Marks};
++use crate::model::{Block, BlockId, BlockKind};
 +use fdl_core::web_video;
 +use gpui::{prelude::FluentBuilder, *};
 +
@@ -558,8 +792,6 @@ index 0000000000000000000000000000000000000000..0e4f64291c3cd4969c63981d0ae1d5af
 +
 +#[derive(Default)]
 +pub struct VideoUi {
-+    /// The link panel is open for a video's address (「/」 › 网页视频).
-+    pub(super) asking: bool,
 +    /// The player pressed last, whose toolbar shows until a press elsewhere, an edit or esc.
 +    pub(super) on: Option<BlockId>,
 +    /// Asked for with a click while 自动下载网络图片 is off.
@@ -594,40 +826,7 @@ index 0000000000000000000000000000000000000000..0e4f64291c3cd4969c63981d0ae1d5af
 +        cx.notify();
 +    }
 +
-+    /// ⌘V of a video's address on an empty line: the link, then the video, so ⌘Z leaves the link.
-+    pub(super) fn paste_video(&mut self, text: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> bool {
-+        if !cfg!(target_os = "macos") || self.markdown || self.card.is_some() || self.core.in_block_mode() || !self.core.sel.is_collapsed() { return false }
-+        let id = self.core.sel.head.block;
-+        if !self.core.block(id).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty()) || self.core.cell_of(id).is_some() { return false }
-+        let Some(url) = text.and_then(web_video::pasted) else { return false };
-+        self.core.checkpoint(EditKind::Other);
-+        self.core.break_coalescing();
-+        if let Some(t) = self.core.text_mut(id) { t.push(&url, Marks { link: Some(url.clone()), ..Default::default() }) }
-+        self.core.sel = Selection::caret(Pos::new(id, url.len()));
-+        self.core.link_to_video(id, &url);
-+        self.slash = None;
-+        self.changed(window, cx);
-+        true
-+    }
-+
-+    /// 「/」 › 网页视频: the link panel, for the address alone.
-+    pub(super) fn ask_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-+        let h = self.core.sel.head;
-+        self.open_link_panel(h.block, h.offset..h.offset, true, window, cx);
-+        self.videos.asking = true;
-+    }
-+
-+    pub(super) fn submit_video(&mut self, block: BlockId, window: &mut Window, cx: &mut Context<Self>) {
-+        let typed = self.link_field.read(cx).text.trim().to_string();
-+        let Some(url) = web_video::pasted(&typed).or_else(|| web_video::pasted(&format!("https://{typed}"))) else {
-+            return self.toast_kind(ToastKind::Info, tr("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", "Works with video links from YouTube, Bilibili, Tencent Video and Vimeo"), cx)
-+        };
-+        self.close_link_panel(window, cx);
-+        self.core.link_to_video(block, &url);
-+        self.changed(window, cx);
-+    }
-+
-+    /// A link's 更多 › 转为视频.
++    /// The link `url` of `block`, as its video.
 +    pub(super) fn show_video(&mut self, block: BlockId, url: &str, window: &mut Window, cx: &mut Context<Self>) {
 +        self.hide_link_card(cx);
 +        self.core.link_to_video(block, url);
@@ -917,7 +1116,7 @@ index 0000000000000000000000000000000000000000..0e4f64291c3cd4969c63981d0ae1d5af
 +    }
 +}
 diff --git a/src/folder_page.rs b/src/folder_page.rs
-index 5ee2f0ac290bf5afeb8cca7f3089a24644c54b12..dd2a63967e84a71ad4505a23f2d06462b5c5431a 100644
+index 8865a44621f8628ccbdf4a40d2cca57baa992d8e..ecf7ac34105917ae5bb2cad4b91a2c696c0ff869 100644
 --- a/src/folder_page.rs
 +++ b/src/folder_page.rs
 @@ -452,6 +452,7 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, ink: Option<Hsla>, quot
@@ -929,7 +1128,7 @@ index 5ee2f0ac290bf5afeb8cca7f3089a24644c54b12..dd2a63967e84a71ad4505a23f2d06462
          _ => {}
      }
 diff --git a/src/l10n/en.rs b/src/l10n/en.rs
-index dde32c591237f5261b8d526e5d56f00f92f30078..095dbe58019cae67e1ac3747d35ad8b2627a498e 100644
+index f061cf19d1c8c5c685d2f09d636912ca51b7254d..3567c33e02c3602927f072e79a4dd50e2951cfc7 100644
 --- a/src/l10n/en.rs
 +++ b/src/l10n/en.rs
 @@ -115,6 +115,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
@@ -963,29 +1162,31 @@ index 44e4c2b73c0aebf70946c2f751b1e59857dc781d..bc189f3e93c310f1047e9ecbdba4ee7a
  pub fn of(i: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
 diff --git a/src/l10n/strings/web_video.rs b/src/l10n/strings/web_video.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..702ef95def4219ca20fd49d4ba99f57af33f0c5d
+index 0000000000000000000000000000000000000000..621f261334f8338ca98f0715bede2193f37b1913
 --- /dev/null
 +++ b/src/l10n/strings/web_video.rs
-@@ -0,0 +1,7 @@
-+//! 网页视频: the Chinese key, then 繁體中文, 日本語, 한국어, Français, Español, العربية, Türkçe, Tiếng Việt.
+@@ -0,0 +1,9 @@
++//! 网页视频 and the question after a paste: the Chinese key, then 繁體中文, 日本語, 한국어, Français, Español, العربية, Türkçe, Tiếng Việt.
 +pub(super) const STRINGS: &[super::Row] = &[
 +    ("网页视频", ["網頁影片", "Web 動画", "웹 동영상", "Vidéo web", "Vídeo web", "فيديو ويب", "Web videosu", "Video web"]),
 +    ("转为视频", ["轉為影片", "動画として表示", "동영상으로 보기", "Afficher la vidéo", "Mostrar como vídeo", "عرض كفيديو", "Video olarak göster", "Hiện dưới dạng video"]),
 +    ("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", ["支援 YouTube、嗶哩嗶哩、騰訊視頻和 Vimeo 的影片連結", "YouTube、Bilibili、Tencent Video、Vimeo の動画リンクに対応しています", "YouTube, Bilibili, Tencent Video, Vimeo 동영상 링크를 지원합니다", "Accepte les liens vidéo de YouTube, Bilibili, Tencent Video et Vimeo", "Admite enlaces de vídeo de YouTube, Bilibili, Tencent Video y Vimeo", "يدعم روابط الفيديو من YouTube وBilibili وTencent Video وVimeo", "YouTube, Bilibili, Tencent Video ve Vimeo video bağlantılarını destekler", "Hỗ trợ liên kết video từ YouTube, Bilibili, Tencent Video và Vimeo"]),
 +    ("视频加载失败，点击重试", ["影片載入失敗，點一下重試", "動画を読み込めませんでした。クリックで再試行します。", "동영상을 불러오지 못했습니다. 클릭하여 다시 시도하세요.", "La vidéo n’a pas pu être chargée. Cliquez pour réessayer.", "No se pudo cargar el vídeo. Haz clic para reintentar.", "تعذّر تحميل الفيديو. انقر للمحاولة مجددًا.", "Video yüklenemedi. Yeniden denemek için tıklayın.", "Không tải được video. Nhấp để thử lại."]),
++    ("保留链接", ["保留連結", "リンクのままにする", "링크로 두기", "Garder le lien", "Mantener el enlace", "الإبقاء على الرابط", "Bağlantı olarak bırak", "Giữ liên kết"]),
++    ("显示为视频", ["顯示為影片", "動画として表示", "동영상으로 보기", "Afficher la vidéo", "Mostrar como vídeo", "عرض كفيديو", "Video olarak göster", "Hiện dưới dạng video"]),
 +];
 diff --git a/tools/harness/web_video.py b/tools/harness/web_video.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..cc1a4b9b9e64805a671714a9a861c0a80f4259f6
+index 0000000000000000000000000000000000000000..621068d7f402a5ae92fc979a2fba158292e70459
 --- /dev/null
 +++ b/tools/harness/web_video.py
-@@ -0,0 +1,54 @@
-+"""网页视频 (src/editor/web_video.rs): a video's address becomes its player, and back.
+@@ -0,0 +1,61 @@
++"""网页视频 (src/editor/web_video.rs): a video's address becomes its player when asked to, and back.
 +
 +With 自动下载网络图片 off, so nothing here goes online: a player is a still card until clicked. The address pasted on an
-+empty line becomes a video, ⌘Z leaves the link, ⌘⇧Z the video again; pasted after words it stays an address; one of
-+another site stays an address; 「/」 › 网页视频 takes a bare address and says no to another site's. What is written to
-+the note is checked each time.
++empty line stays a link, with the question under it: typing on and Enter keep it, ↓ and Enter make it a video, ⌘Z
++leaves the link, ⌘⇧Z the video again; pasted after words or with ⌘⇧V, and one of another site, it is never asked about;
++「/」 › 网页视频 takes a bare address and says no to another site's. What is written to the note is checked each time.
 +
 +Build with --release --features devtools, then run this file (macOS). FDL_BIN selects another build. Only scratch libraries are used.
 +"""
@@ -1019,18 +1220,25 @@ index 0000000000000000000000000000000000000000..cc1a4b9b9e64805a671714a9a861c0a8
 +    return (out / "lib" / "Start.xml").read_text()
 +
 +
-+paste = ["key cmd-v", "wait 400"]
++paste, take = ["key cmd-v", "wait 400"], ["key down", "wait 100", "key enter", "wait 300"]
++LINK = f'<a href="{BILI}">'
 +got = run("paste", paste)
-+assert FRAME in got, f"a pasted address is no video:\n{got}"
-+got = run("undo", [*paste, "key cmd-z"])
-+assert "<iframe" not in got and f'<a href="{BILI}">' in got, f"⌘Z leaves no link:\n{got}"
-+got = run("redo", [*paste, "key cmd-z", "wait 200", "key cmd-shift-z"])
++assert "<iframe" not in got and LINK in got, f"a pasted address is no link:\n{got}"
++got = run("enter", [*paste, "key enter", "wait 200", "type 下一行"])
++assert "<iframe" not in got and LINK in got and "<p>下一行</p>" in got, f"Enter after a paste is no new line:\n{got}"
++got = run("take", [*paste, *take])
++assert FRAME in got, f"↓ and Enter make no video:\n{got}"
++got = run("undo", [*paste, *take, "key cmd-z"])
++assert "<iframe" not in got and LINK in got, f"⌘Z leaves no link:\n{got}"
++got = run("redo", [*paste, *take, "key cmd-z", "wait 200", "key cmd-shift-z"])
 +assert FRAME in got, f"⌘⇧Z brings no video back:\n{got}"
-+got = run("words", ["key up", "key end", *paste])
++got = run("words", ["key up", "key end", *paste, *take])
 +assert "<iframe" not in got and BILI in got, f"an address pasted after words:\n{got}"
-+got = run("other", paste, OTHER)
++got = run("plain", ["key cmd-shift-v", "wait 400", *take])
++assert "<iframe" not in got and BILI in got, f"⌘⇧V:\n{got}"
++got = run("other", [*paste, *take], OTHER)
 +assert "<iframe" not in got and OTHER in got, f"another site's address:\n{got}"
 +slash = ["type /网页视频", "wait 300", "key enter", "wait 400"]
 +got = run("slash", [*slash, f"type {OTHER}", "key enter", "wait 300", "key cmd-a", f"type {BILI.removeprefix('https://')}", "key enter"])
 +assert FRAME in got and OTHER not in got, f"「/」 › 网页视频:\n{got}"
-+print(f"web video: pasted, undone, redone, left alone in words, and from 「/」 ({work})")
++print("web video: asked first, taken, undone, redone, left alone in words, plain and of another site, and from 「/」")

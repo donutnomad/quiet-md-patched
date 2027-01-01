@@ -1,0 +1,1264 @@
+diff --git a/crates/core/src/editor/fuzz_tests.rs b/crates/core/src/editor/fuzz_tests.rs
+index 95f21e0535b6b7c292e364064c2726fcc421a9fa..2cc05f5f76a2990bca2c2470760b85fce93e59e8 100644
+--- a/crates/core/src/editor/fuzz_tests.rs
++++ b/crates/core/src/editor/fuzz_tests.rs
+@@ -494,7 +494,22 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
+ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
+     let us = c.units();
+     let any = |rng: &mut Rng| rng.pick(&us).id;
+-    match rng.below(43) {
++    match rng.below(44) {
++        // X 帖子: a card in place of a link, asked for a while ago
++        43 => {
++            let id = any(rng);
++            if rng.chance(50) && matches!(c.kind_of(id), Some(BlockKind::Text)) && c.text_of(id).is_some_and(|t| t.is_empty()) {
++                c.checkpoint(EditKind::Other);
++                c.break_coalescing();
++                let u = "https://x.com/a/status/1";
++                if let Some(t) = c.text_mut(id) { t.push(u, Marks { link: Some(u.into()), ..Default::default() }) }
++            }
++            let mut links: Vec<(BlockId, String)> = vec![];
++            for u in &us { links.extend(c.text_of(u.id).into_iter().flat_map(|t| t.spans().filter_map(|(_, m)| m.link.clone())).map(|l| (u.id, l))) }
++            let Some((id, url)) = links.get(rng.below(links.len().max(1))).cloned() else { return "link_to_post(none)".into() };
++            let card = Block::new(BlockKind::Callout { emoji: "𝕏".into(), bg: None, border: None, text_color: None, md: None }, RichText::default()).with_children(vec![Block::text("@a"), Block::text(rng.pick(TEXTS))]);
++            format!("link_to_post({id:?}) = {:?}", c.link_to_post(id, &url, card))
++        }
+         // 网页视频: a link made one, and back
+         42 => {
+             let vs = visible(c, |b| crate::web_video::address(&b.kind).is_some());
+diff --git a/crates/core/src/editor/mod.rs b/crates/core/src/editor/mod.rs
+index 19f53d3d340ccfc73103d3f4784874786a29dddb..024c91107cc6085be4bfb141cf4fb32415b495b9 100644
+--- a/crates/core/src/editor/mod.rs
++++ b/crates/core/src/editor/mod.rs
+@@ -10,3 +10,4 @@ pub mod json;
+ pub mod table_ops;
+ pub mod vim;
+ mod web_video;
++mod x_post;
+diff --git a/crates/core/src/editor/x_post.rs b/crates/core/src/editor/x_post.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b751ce26572fe720e1ba5c50268ea987c6e9b49
+--- /dev/null
++++ b/crates/core/src/editor/x_post.rs
+@@ -0,0 +1,69 @@
++//! A link made the post it is the address of (`crate::x_post`).
++use super::core::{Core, EditKind, Pos, Selection, TITLE, siblings_at};
++use crate::model::*;
++
++impl Core {
++    /// Whether the link `url` is still in block `id`.
++    pub fn has_link(&self, id: BlockId, url: &str) -> bool { id != TITLE && self.block(id).is_some_and(|b| b.text.spans().any(|(_, m)| m.link.as_deref() == Some(url))) }
++
++    /// `card` in place of paragraph `id` when that holds only the link `url`, else after the block. It may come long
++    /// after it was asked for: nothing once the link is gone, and a caret that has moved on stays where it is.
++    pub fn link_to_post(&mut self, id: BlockId, url: &str, card: Block) -> Option<BlockId> {
++        if !self.has_link(id, url) { return None }
++        let b = self.block(id)?;
++        let alone = matches!(b.kind, BlockKind::Text) && b.children.is_empty() && b.text.spans().all(|(_, m)| m.inline.is_none() && m.link.as_deref() == Some(url));
++        self.checkpoint(EditKind::Other);
++        self.break_coalescing();
++        if !alone {
++            let new = card.id;
++            self.insert_after(id, card);
++            return Some(new)
++        }
++        let b = self.block_mut(id)?;
++        (b.kind, b.text, b.children) = (card.kind, card.text, card.children);
++        self.extra.retain(|s| s.head.block != id && s.anchor.block != id);
++        if self.sel.head.block == id || self.sel.anchor.block == id {
++            let next = self.path(id).and_then(|p| { let (list, i) = siblings_at(&self.doc.blocks, &p)?; list.get(i + 1).filter(|b| b.kind.has_text()).map(|b| b.id) });
++            let next = next.unwrap_or_else(|| { let b = Block::text(""); let n = b.id; self.insert_after(id, b); n });
++            self.sel = Selection::caret(Pos::new(next, 0));
++        }
++        Some(id)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const URL: &str = "https://x.com/a/status/1";
++
++    fn core(xml: &str) -> Core { Core::new(crate::docxml::parse(&format!("<title>T</title>{xml}")).unwrap()) }
++    fn card() -> Block { Block::new(BlockKind::Callout { emoji: "𝕏".into(), bg: None, border: None, text_color: None, md: None }, RichText::default()).with_children(vec![Block::text("hi")]) }
++
++    #[test]
++    fn the_card_takes_the_links_line_and_leaves_a_caret_elsewhere() {
++        let mut c = core(&format!("<p><a href=\"{URL}\">{URL}</a></p><p>后面</p>"));
++        let (id, after, was) = (c.doc.blocks[0].id, c.doc.blocks[1].id, c.doc.clone());
++        c.sel = Selection::caret(Pos::new(after, 3));
++        assert_eq!(c.link_to_post(id, URL, card()), Some(id));
++        assert_eq!((c.doc.blocks.len(), c.sel), (2, Selection::caret(Pos::new(after, 3))));
++        assert!(matches!(c.doc.blocks[0].kind, BlockKind::Callout { .. }));
++        c.undo();
++        assert_eq!(c.doc, was);
++        // still on the line: on to the next
++        c.sel = Selection::caret(Pos::new(id, URL.len()));
++        c.link_to_post(id, URL, card()).unwrap();
++        assert_eq!(c.sel, Selection::caret(Pos::new(after, 0)));
++    }
++
++    #[test]
++    fn words_around_the_link_stay_and_a_link_gone_gets_nothing() {
++        let mut c = core(&format!("<p>看<a href=\"{URL}\">这个</a></p>"));
++        let id = c.doc.blocks[0].id;
++        c.link_to_post(id, URL, card()).unwrap();
++        assert_eq!((c.doc.blocks.len(), c.text_of(id).unwrap().text.as_str()), (2, "看这个"));
++        let n = c.doc.clone();
++        assert_eq!(c.link_to_post(id, "https://x.com/a/status/2", card()), None);
++        assert_eq!(c.link_to_post(TITLE, URL, card()), None);
++        assert_eq!(c.doc, n);
++    }
++}
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 7732b0e00e9c2336a4cf7a57c67e4edc7d3f7f9e..7d03dfb793ef4a326bdbbbdfe720a727de946b3e 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -94,6 +94,7 @@ pub mod api;
+ pub mod writers;
+ pub mod web_video;
+ pub mod whiteboard;
++pub mod x_post;
+ pub mod top_folders;
+ #[cfg(not(target_family = "wasm"))]
+ pub mod zip_export;
+diff --git a/crates/core/src/x_post.rs b/crates/core/src/x_post.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac72d0470cde9f7be7e6207c5a5726b34ffac29c
+--- /dev/null
++++ b/crates/core/src/x_post.rs
+@@ -0,0 +1,358 @@
++//! X 帖子: one post on X kept in the note, its pictures and videos with it, as a 高亮块 of ordinary blocks — so it
++//! reads in any build, is searched and exported as the rest of the page is, and can be edited. What the post says
++//! comes from FxEmbed (`api`), which answers without an account; the files come from X's own servers.
++use crate::board::embeddable::Url;
++use crate::model::*;
++use serde_json::Value;
++
++pub const API: &str = "https://api.fxtwitter.com";
++/// Where X keeps pictures and videos; a file anywhere else is left out.
++pub const SERVERS: [&str; 2] = ["https://pbs.twimg.com/", "https://video.twimg.com/"];
++/// A lone upright picture is no taller than this.
++const TALLEST: f32 = 480.;
++
++/// The number of the post at `url`; None for any other page.
++pub fn id(url: &str) -> Option<String> {
++    let u = Url::parse(url).filter(|u| matches!(u.scheme.as_str(), "http" | "https"))?;
++    let host = ["www.", "m.", "mobile."].iter().find_map(|p| u.hostname.strip_prefix(p)).unwrap_or(&u.hostname);
++    if !matches!(host, "x.com" | "twitter.com") { return None }
++    let path: Vec<&str> = u.pathname.split('/').filter(|s| !s.is_empty()).collect();
++    // /<user>/status/<number>, /i/web/status/<number>, and a picture of it: …/photo/1
++    path.windows(2).skip(1).find(|w| matches!(w[0], "status" | "statuses") && (1..=20).contains(&w[1].len()) && w[1].bytes().all(|b| b.is_ascii_digit())).map(|w| w[1].to_string())
++}
++
++/// The address in what was pasted, when a post's is all there is.
++pub fn pasted(text: &str) -> Option<String> {
++    let s = text.trim();
++    (!s.contains(char::is_whitespace) && id(s).is_some()).then(|| s.to_string())
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct Post {
++    pub author: String,
++    /// The account's name, without its @.
++    pub user: String,
++    pub number: String,
++    /// Unix seconds; 0: not said.
++    pub at: u64,
++    pub text: RichText,
++    /// A long article's title and opening.
++    article: Option<(String, String)>,
++    pub media: Vec<Media>,
++    poll: Option<(Vec<(String, f64)>, u64)>,
++    pub quote: Option<Quote>,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum Quote { Post(Box<Post>), /** Deleted, or not for everyone. */ Gone }
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct Media {
++    pub video: bool,
++    /// Its file, the one wanted first; the next when that is too big.
++    pub urls: Vec<String>,
++    /// The picture standing for a video that is too big in every size.
++    pub poster: Option<String>,
++    /// Width over height.
++    shape: f32,
++    size: (f32, f32),
++    /// The block showing the downloaded file.
++    pub saved: Option<Block>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Fail { /** Deleted, or not for everyone. */ Gone, /** Not an answer we can read. */ Odd }
++
++/// The post in FxEmbed's answer, with the files that are on `servers`.
++pub fn read(answer: &Value, servers: &[&str]) -> Result<Post, Fail> {
++    let s = &answer["status"];
++    if s["type"] == "tombstone" || s.is_null() && answer["code"] == 404 { return Err(Fail::Gone) }
++    let mut p = post(s, servers).ok_or(Fail::Odd)?;
++    p.quote = match &s["quote"] { q if q.is_null() => None, q => Some(post(q, servers).map_or(Quote::Gone, |q| Quote::Post(Box::new(q)))) };
++    Ok(p)
++}
++
++fn post(s: &Value, servers: &[&str]) -> Option<Post> {
++    let str = |v: &Value| v.as_str().map(clean).unwrap_or_default();
++    let (user, number) = (str(&s["author"]["screen_name"]), str(&s["id"]));
++    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
++    if !plain(&user) || !plain(&number) { return None }
++    let author = Some(str(&s["author"]["name"]).replace('\n', " ").trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| user.clone());
++    let article = Some((str(&s["article"]["title"]), str(&s["article"]["preview_text"]))).filter(|a| !a.0.is_empty());
++    let poll = s["poll"]["choices"].as_array().map(|c| (c.iter().map(|c| (str(&c["label"]), c["percentage"].as_f64().unwrap_or(0.))).collect(), s["poll"]["total_votes"].as_u64().unwrap_or(0)));
++    let media = s["media"]["all"].as_array().into_iter().flatten().filter_map(|m| file(m, servers)).collect();
++    Some(Post { author, user, number, at: s["created_timestamp"].as_u64().unwrap_or(0), text: words(s), article, media, poll, quote: None })
++}
++
++fn clean(s: &str) -> String { s.replace("\r\n", "\n").chars().filter(|c| *c == '\n' || !c.is_control() && *c != '\u{fffc}').collect() }
++
++/// The post's text: its addresses written short as X shows them, names and #tags links to X's pages (a tag left
++/// plain would be one of the library's own), the address of its pictures gone.
++fn words(s: &Value) -> RichText {
++    let text = clean(s["text"].as_str().unwrap_or_default());
++    let mut facets: Vec<&Value> = s["raw_text"]["facets"].as_array().into_iter().flatten().collect();
++    facets.sort_by_key(|f| f["indices"][0].as_u64());
++    let link = |url: String| Marks { link: Some(url), ..Default::default() };
++    let (mut out, mut rest) = (RichText::default(), text.as_str());
++    for f in facets {
++        let it = f["original"].as_str().unwrap_or_default();
++        if it.is_empty() { continue }
++        let (written, shown, to) = match f["type"].as_str() {
++            Some("url") => {
++                let Some(full) = f["replacement"].as_str().filter(|u| u.starts_with("http")) else { continue };
++                (if rest.contains(full) { full.to_string() } else { it.to_string() }, f["display"].as_str().unwrap_or(full).to_string(), Some(full.to_string()))
++            }
++            Some("mention") => { let w = format!("@{it}"); (w.clone(), w, Some(format!("https://x.com/{it}"))) }
++            Some("hashtag") => { let w = format!("#{it}"); (w.clone(), w, Some(format!("https://x.com/hashtag/{it}"))) }
++            Some("media") => (it.to_string(), String::new(), None),
++            _ => continue,
++        };
++        let Some(i) = rest.find(&written) else { continue };
++        out.push(&rest[..i], Marks::default());
++        out.push(&shown, to.map(link).unwrap_or_default());
++        rest = &rest[i + written.len()..];
++    }
++    out.push(rest, Marks::default());
++    let tags: Vec<_> = out.tag_spans().into_iter().map(|(r, _)| r).collect();
++    for r in tags {
++        let to = format!("https://x.com/hashtag/{}", out.text[r.clone()].trim_start_matches('#'));
++        out.update_marks(r, |m| m.link = Some(to.clone()));
++    }
++    out
++}
++
++fn file(m: &Value, servers: &[&str]) -> Option<Media> {
++    let here = |u: &&str| servers.iter().any(|s| u.starts_with(s));
++    let url = |v: &Value| v.as_str().filter(here).map(str::to_string);
++    let size = (m["width"].as_f64().unwrap_or(0.) as f32, m["height"].as_f64().unwrap_or(0.) as f32);
++    let shape = if size.0 > 0. && size.1 > 0. { size.0 / size.1 } else { 1. };
++    let (video, urls, poster) = match m["type"].as_str()? {
++        "photo" => { let u = url(&m["url"])?; (false, if u.contains("name=orig") { vec![u.clone(), u.replace("name=orig", "name=large")] } else { vec![u] }, None) }
++        "video" | "gif" => {
++            let mut all: Vec<(u64, u64, String)> = m["formats"].as_array().into_iter().flatten().filter(|f| f["container"] == "mp4")
++                .filter_map(|f| Some((f["bitrate"].as_u64().unwrap_or(0), url(&f["url"])?))).map(|(rate, u)| (short_side(&u), rate, u)).collect();
++            all.sort();
++            // 720p, then smaller; the smallest when they are all larger
++            let fit = all.iter().filter(|f| f.0 <= 720).count().max(1);
++            all.truncate(fit);
++            let mut urls: Vec<String> = all.into_iter().rev().map(|f| f.2).collect();
++            if urls.is_empty() { urls.extend(url(&m["url"]).filter(|u| !u.contains(".m3u8"))) }
++            (true, urls, url(&m["thumbnail_url"]))
++        }
++        _ => return None,
++    };
++    if urls.is_empty() && poster.is_none() { return None }
++    Some(Media { video, urls, poster, shape, size, saved: None })
++}
++
++/// Of `…/vid/avc1/1280x720/….mp4`, 720; 0 where the address doesn't say (a GIF's).
++fn short_side(url: &str) -> u64 {
++    url.split('/').find_map(|s| { let (w, h) = s.split_once('x')?; Some(w.parse::<u64>().ok()?.min(h.parse().ok()?)) }).unwrap_or(0)
++}
++
++impl Post {
++    pub fn url(&self) -> String { format!("https://x.com/{}/status/{}", self.user, self.number) }
++
++    /// Everything to download, the quoted post's with it.
++    pub fn files(&mut self) -> Vec<(String, &mut Media)> {
++        let name = format!("{}-{}", self.user, self.number);
++        let mut out: Vec<_> = self.media.iter_mut().map(|m| (name.clone(), m)).collect();
++        if let Some(Quote::Post(q)) = &mut self.quote { out.extend(q.files()) }
++        out
++    }
++}
++
++/// What the card says besides the post.
++pub struct Says { /** 在 X 上查看 */ pub view: &'static str, /** {n} 票 */ pub votes: &'static str, /** 引用的帖子已删除或不公开 */ pub gone: &'static str }
++
++/// The post as a 高亮块; in a Markdown note (`markdown`), which has neither those nor columns, as a quote.
++/// `grids`: pictures may go side by side.
++pub fn card(p: Post, grids: bool, markdown: bool, says: &Says) -> Block {
++    let (url, grids) = (p.url(), grids && !markdown);
++    let mut all = blocks(p, grids, markdown, says);
++    all.push(line(&[(says.view, Marks { link: Some(url), ..Default::default() })]));
++    let c = |n: &str| Some(ColorName(n.into()));
++    let kind = if markdown { BlockKind::Quote } else { BlockKind::Callout { emoji: "𝕏".into(), bg: c("light-gray"), border: c("gray"), text_color: None, md: None } };
++    Block::new(kind, RichText::default()).with_children(all)
++}
++
++fn line(parts: &[(&str, Marks)]) -> Block {
++    let mut t = RichText::default();
++    for (s, m) in parts { t.push(s, m.clone()) }
++    Block::new(BlockKind::Text, t)
++}
++
++fn blocks(p: Post, grids: bool, markdown: bool, says: &Says) -> Vec<Block> {
++    let bold = || Marks { bold: true, ..Default::default() };
++    let gray = || Marks { text_color: Some(ColorName("gray".into())), ..Default::default() };
++    let when = if p.at == 0 { String::new() } else { let (y, m, d, h, mi) = crate::time::civil(p.at); format!(" · {y}-{m:02}-{d:02} {h:02}:{mi:02}") };
++    let mut out = vec![line(&[(&p.author, bold()), (" ", Marks::default()), (&format!("@{}{when}", p.user), gray())])];
++    // a blank line starts a paragraph
++    let (mut at, end) = (0, p.text.len());
++    while at < end {
++        let stop = p.text.text[at..].find("\n\n").map_or(end, |i| at + i);
++        let s = &p.text.text[at..stop];
++        let from = at + s.len() - s.trim_start().len();
++        if !s.trim().is_empty() { out.push(Block::new(BlockKind::Text, p.text.slice(from..from + s.trim().len()))) }
++        at = (stop + 2).min(end);
++    }
++    if let Some((title, opening)) = &p.article {
++        out.push(line(&[(title, bold())]));
++        if !opening.trim().is_empty() { out.push(line(&[(opening.trim(), Marks::default())])) }
++    }
++    let mut row = vec![];
++    for m in p.media {
++        if !m.video { row.push(m); continue }
++        out.extend(pictures(std::mem::take(&mut row), grids, markdown));
++        out.extend(m.saved);
++    }
++    out.extend(pictures(row, grids, markdown));
++    if let Some((choices, votes)) = p.poll {
++        for (label, share) in choices { out.push(Block::new(BlockKind::Bullet, line(&[(&label, Marks::default()), (&format!(" · {share}%"), gray())]).text)) }
++        out.push(line(&[(&says.votes.replace("{n}", &commas(votes)), gray())]));
++    }
++    match p.quote {
++        Some(Quote::Post(q)) => out.push(Block::new(BlockKind::Quote, RichText::default()).with_children(blocks(*q, grids, markdown, says))),
++        Some(Quote::Gone) => out.push(Block::new(BlockKind::Quote, RichText::default()).with_children(vec![line(&[(says.gone, gray())])])),
++        None => {}
++    }
++    out
++}
++
++/// Two or three side by side, four as two rows of two; a row's pictures are one height, each column as wide as its
++/// picture is in proportion. In Markdown each is plain `![](…)`.
++fn pictures(all: Vec<Media>, grids: bool, markdown: bool) -> Vec<Block> {
++    if markdown { return all.into_iter().filter_map(|m| m.saved).collect() }
++    let n = if all.len() == 3 { 3 } else { 2 };
++    let mut out = vec![];
++    let mut all = all.into_iter().filter(|m| m.saved.is_some()).peekable();
++    while all.peek().is_some() {
++        let row: Vec<Media> = all.by_ref().take(if grids { n } else { 1 }).collect();
++        if let [m] = &row[..] {
++            let (w, h) = m.size;
++            out.extend(m.saved.clone().map(|mut b| {
++                if let BlockKind::Image { width, height, .. } = &mut b.kind && h > TALLEST && h > w { (*width, *height) = (Some((w * TALLEST / h).round()), Some(TALLEST)) }
++                b.align = Align::Left;
++                b
++            }));
++            continue
++        }
++        let shape = |m: &Media| m.shape.clamp(0.3, 4.);
++        let sum: f32 = row.iter().map(shape).sum();
++        let cols = row.into_iter().map(|m| { let ratio = shape(&m) / sum; Block::new(BlockKind::Column { ratio }, RichText::default()).with_children(m.saved.into_iter().collect()) }).collect();
++        out.push(Block::new(BlockKind::Grid, RichText::default()).with_children(cols));
++    }
++    out
++}
++
++fn commas(n: u64) -> String {
++    let s = n.to_string();
++    s.char_indices().flat_map(|(i, c)| (i > 0 && (s.len() - i).is_multiple_of(3)).then_some(',').into_iter().chain([c])).collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++    const SAYS: Says = Says { view: "在 X 上查看", votes: "{n} 票", gone: "引用的帖子已删除或不公开" };
++
++    #[test]
++    fn only_a_posts_address_is_one() {
++        for (u, n) in [("https://x.com/NASA/status/123?s=20&t=abc", "123"), ("https://twitter.com/a_b/status/9", "9"), ("http://mobile.twitter.com/a/statuses/77", "77"),
++            ("https://x.com/i/web/status/5", "5"), ("https://www.x.com/NASA/status/123/photo/2", "123"), ("https://x.com/status/status/8#m", "8")] { assert_eq!(id(u).as_deref(), Some(n), "{u}"); }
++        for u in ["https://x.com/NASA", "https://x.com/search?q=status/12", "https://t.co/abc", "https://x.com/NASA/status/", "https://x.com/NASA/status/12a", "https://x.com/i/spaces/1ab", "https://notx.com/a/status/1",
++            "https://x.com/status/1", "x.com/a/status/1", "ftp://x.com/a/status/1"] { assert_eq!(id(u), None, "{u}"); }
++        assert_eq!(pasted(" https://x.com/a/status/1\n").as_deref(), Some("https://x.com/a/status/1"));
++        assert_eq!(pasted("看 https://x.com/a/status/1"), None);
++    }
++
++    fn photo(n: &str, w: u32, h: u32) -> Value { json!({ "type": "photo", "url": format!("https://pbs.twimg.com/media/{n}.jpg?name=orig"), "width": w, "height": h }) }
++
++    fn answer() -> Value {
++        json!({ "code": 200, "status": { "type": "status", "id": "42", "author": { "name": "Jane & Co", "screen_name": "jane" }, "created_timestamp": 1_700_000_000u64,
++            "text": "Hi @Bob, see https://example.com/a/very/long/way #sky\nsame paragraph\n\nnext & last #tag2 https://t.co/pic",
++            "raw_text": { "facets": [
++                { "type": "media", "indices": [90, 99], "original": "https://t.co/pic", "replacement": "https://x.com/jane/status/42/photo/1" },
++                { "type": "url", "indices": [13, 30], "original": "https://t.co/url", "replacement": "https://example.com/a/very/long/way", "display": "example.com/a/very…" },
++                { "type": "mention", "indices": [3, 7], "original": "Bob", "id": "1" },
++                { "type": "hashtag", "indices": [31, 35], "original": "sky" } ] },
++            "media": { "all": [photo("a", 800, 600), photo("b", 600, 800),
++                { "type": "video", "url": "https://video.twimg.com/v/1920x1080/x.mp4", "thumbnail_url": "https://pbs.twimg.com/t.jpg", "width": 1920, "height": 1080, "formats": [
++                    { "container": "m3u8", "url": "https://video.twimg.com/v/x.m3u8" }, { "container": "mp4", "bitrate": 9, "url": "https://video.twimg.com/v/1920x1080/x.mp4" },
++                    { "container": "mp4", "bitrate": 2, "url": "https://video.twimg.com/v/640x360/x.mp4" }, { "container": "mp4", "bitrate": 5, "url": "https://video.twimg.com/v/1280x720/x.mp4" } ] },
++                { "type": "photo", "url": "https://example.com/elsewhere.jpg", "width": 5, "height": 5 } ] },
++            "poll": { "choices": [{ "label": "Yes", "count": 3, "percentage": 57.5 }, { "label": "No", "count": 1, "percentage": 42.5 }], "total_votes": 17502391 },
++            "quote": { "type": "tombstone", "reason": "deleted" } } })
++    }
++
++    fn saved(p: &mut Post) {
++        for (name, m) in p.files() {
++            let src = m.urls[0].rsplit('/').next().unwrap().split('?').next().unwrap().to_string();
++            m.saved = Some(Block::new(if m.video { BlockKind::File(FileBlock { src_kind: "path".into(), src, name, view: FileView::Preview }) }
++                else { BlockKind::Image { src_kind: "src".into(), src, width: None, height: None, caption: None, crop: None, share: None } }, RichText::default()));
++        }
++    }
++
++    #[test]
++    fn a_post_is_a_callout_of_ordinary_blocks() {
++        let mut p = read(&answer(), &SERVERS).unwrap();
++        assert_eq!(p.media[2].urls, ["https://video.twimg.com/v/1280x720/x.mp4", "https://video.twimg.com/v/640x360/x.mp4"]);
++        assert_eq!(p.media[0].urls[1], "https://pbs.twimg.com/media/a.jpg?name=large");
++        assert_eq!(p.files().len(), 3);
++        saved(&mut p);
++        let doc = Document { blocks: vec![card(p, true, false, &SAYS)], ..Default::default() };
++        // (the library's own tags are the user's)
++        assert!(doc.tags().is_empty(), "{:?}", doc.tags());
++        let xml = crate::docxml::serialize(&doc);
++        assert_eq!(crate::docxml::serialize(&crate::docxml::parse(&xml).unwrap()), xml);
++        let xml = xml.lines().map(str::trim_start).collect::<String>();
++        for s in ["<b>Jane &amp; Co</b>", ">@jane · 2023-11-1", "<a href=\"https://x.com/Bob\">@Bob</a>, see <a href=\"https://example.com/a/very/long/way\">example.com/a/very…</a> <a href=\"https://x.com/hashtag/sky\">#sky</a><br/>same paragraph</p>",
++            "<p>next &amp; last <a href=\"https://x.com/hashtag/tag2\">#tag2</a></p><grid>", "<column width-ratio=\"0.64\"><img src=\"a.jpg\"", "name=\"jane-42\"", "<li>Yes", "57.5%", "17,502,391 票",
++            "引用的帖子已删除或不公开", "<a href=\"https://x.com/jane/status/42\">在 X 上查看</a></p></callout>"] { assert!(xml.contains(s), "{s}\n{xml}"); }
++    }
++
++    #[test]
++    fn pictures_go_in_rows_by_how_many_there_are() {
++        let rows = |n: usize, grids: bool| {
++            let mut a = answer();
++            a["status"]["media"]["all"] = (0..n).map(|i| photo(&i.to_string(), 600, 1200)).collect();
++            (a["status"]["poll"], a["status"]["quote"]) = (Value::Null, Value::Null);
++            let mut p = read(&a, &SERVERS).unwrap();
++            saved(&mut p);
++            card(p, grids, false, &SAYS).children.iter().filter_map(|b| match &b.kind { BlockKind::Grid => Some(b.children.len()), BlockKind::Image { .. } => Some(1), _ => None }).collect::<Vec<_>>()
++        };
++        assert_eq!([rows(1, true), rows(2, true), rows(3, true), rows(4, true), rows(0, true)], [vec![1], vec![2], vec![3], vec![2, 2], vec![]]);
++        assert_eq!(rows(3, false), [1, 1, 1]);
++        // alone and upright: no taller than a screen
++        let mut p = read(&json!({ "status": { "type": "status", "id": "1", "author": { "screen_name": "a" }, "text": "", "media": { "all": [photo("t", 1000, 4000)] } } }), &SERVERS).unwrap();
++        saved(&mut p);
++        let c = card(p, true, false, &SAYS);
++        assert!(matches!(c.children[1].kind, BlockKind::Image { width: Some(120.), height: Some(480.), .. }), "{:?}", c.children[1]);
++        assert_eq!(c.children[0].text.text, "a @a");
++    }
++
++    #[test]
++    fn a_quoted_post_comes_along_and_a_missing_one_says_so() {
++        let mut a = answer();
++        a["status"]["quote"] = json!({ "type": "status", "id": "7", "author": { "name": "", "screen_name": "q" }, "text": "older", "media": { "all": [photo("q", 9, 9)] } });
++        let mut p = read(&a, &SERVERS).unwrap();
++        assert_eq!(p.files().last().unwrap().0, "q-7");
++        saved(&mut p);
++        let c = card(p, true, false, &SAYS);
++        let q = c.children.iter().find(|b| matches!(b.kind, BlockKind::Quote)).unwrap();
++        assert_eq!(q.children.iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>(), ["q @q", "older", ""]);
++        assert_eq!(read(&json!({ "code": 404, "status": null }), &SERVERS), Err(Fail::Gone));
++        assert_eq!(read(&json!({ "code": 200, "status": { "type": "tombstone", "reason": "private" } }), &SERVERS), Err(Fail::Gone));
++        assert_eq!(read(&json!({ "hello": 1 }), &SERVERS), Err(Fail::Odd));
++    }
++
++    #[test]
++    fn a_video_with_no_small_size_takes_the_smallest() {
++        let v = json!({ "type": "gif", "url": "https://video.twimg.com/tweet_video/a.mp4", "formats": [] });
++        assert_eq!(file(&v, &SERVERS).unwrap().urls, ["https://video.twimg.com/tweet_video/a.mp4"]);
++        let f = |s: &str, r: u32| json!({ "container": "mp4", "bitrate": r, "url": format!("https://video.twimg.com/{s}/a.mp4") });
++        let v = json!({ "type": "video", "url": "", "formats": [f("3840x2160", 9), f("1920x1080", 5)] });
++        assert_eq!(file(&v, &SERVERS).unwrap().urls, ["https://video.twimg.com/1920x1080/a.mp4"]);
++        assert_eq!(commas(1234567), "1,234,567");
++    }
++}
+diff --git a/src/editor/image.rs b/src/editor/image.rs
+index 8897206931f1634e47f30ef51717e316424da83e..0e088fc5be6857eb82151178c32e9686026a1e10 100644
+--- a/src/editor/image.rs
++++ b/src/editor/image.rs
+@@ -2629,7 +2629,7 @@ pub(super) fn image_block_from(assets: &Path, bytes: &[u8], ext: &str) -> Result
+ 
+ /// `image_block_from` for a file that has a name of its own, which its copy keeps.
+ /// The picture copied into `assets`, as an image block.
+-fn image_block_named(assets: &Path, bytes: &[u8], ext: &str, name: Option<&str>) -> Result<Block, &'static str> {
++pub(super) fn image_block_named(assets: &Path, bytes: &[u8], ext: &str, name: Option<&str>) -> Result<Block, &'static str> {
+     let path = store_image_in(assets, bytes, ext, name)?;
+     // An SVG's PNG is drawn at twice its size or more: shown at the SVG's own width.
+     let width = if is_svg_ext(&ext.to_ascii_lowercase()) { svg_size(bytes).map(|(w, _)| w.round()) } else { None };
+diff --git a/src/editor/menus.rs b/src/editor/menus.rs
+index 08884a29cdaac77feeeb17e7edc47bc397ccd70d..ba6ae321d250508269372409e55bb32673703959 100644
+--- a/src/editor/menus.rs
++++ b/src/editor/menus.rs
+@@ -24,6 +24,7 @@ pub enum SlashKind {
+     Html,
+     /// 网页视频 (web_video.rs): the link panel for its address.
+     WebVideo,
++    XPost,
+     Countdown,
+     Button,
+     File,
+@@ -158,6 +159,7 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
+         keywords: &["视频", "文件", "附件", "shipinhuowenjian", "sphwj", "shipin", "wenjian", "fujian", "file", "video", "attachment"],
+     },
+     SlashItem { kind: SlashKind::WebVideo, label: "网页视频", icon: "circle-play", color: WATHET, group: 1, keywords: &["网页视频", "嵌入视频", "wangyeshipin", "wysp", "shipin", "sp", "youtube", "bilibili", "哔哩哔哩", "b站", "vimeo", "腾讯视频", "video", "embed"] },
++    SlashItem { kind: SlashKind::XPost, label: "X 帖子", icon: "comment", color: NEUTRAL, group: 1, keywords: &["xtiezi", "xtz", "tiezi", "tz", "推特", "推文", "tuite", "tuiwen", "twitter", "tweet", "x post"] },
+     SlashItem { kind: SlashKind::Embed, label: "嵌入文档", icon: "view-preview", color: WATHET, group: 1, keywords: &["嵌入", "同步块", "qianru", "qr", "qianruwendang", "qrwd", "embed", "transclude", "synced", "page"] },
+     SlashItem { kind: SlashKind::Table, label: "表格", icon: "table", color: TEAL, group: 1, keywords: &["table", "biaoge", "bg"] },
+     SlashItem {
+@@ -241,7 +243,7 @@ pub struct TileGroup {
+ pub const TILES: &[TileGroup] = &[
+     TileGroup { title: "文本", kinds: &[SlashKind::Text, SlashKind::Heading(1), SlashKind::Heading(2), SlashKind::Heading(3), SlashKind::Heading(4), SlashKind::Heading(5)] },
+     TileGroup { title: "列表与块", kinds: &[SlashKind::Bullet, SlashKind::Ordered, SlashKind::Todo, SlashKind::Quote, SlashKind::Callout, SlashKind::Code, SlashKind::Divider] },
+-    TileGroup { title: "媒体", kinds: &[SlashKind::Image, SlashKind::File, SlashKind::WebVideo, SlashKind::Embed, SlashKind::Link, SlashKind::Formula] },
++    TileGroup { title: "媒体", kinds: &[SlashKind::Image, SlashKind::File, SlashKind::WebVideo, SlashKind::XPost, SlashKind::Embed, SlashKind::Link, SlashKind::Formula] },
+     TileGroup { title: "表格与画板", kinds: &[SlashKind::Table, SlashKind::Grid, SlashKind::DataTable, SlashKind::Board] },
+     TileGroup { title: "小应用", kinds: &[SlashKind::Button, SlashKind::Reminder, SlashKind::Countdown, SlashKind::Html] },
+ ];
+@@ -314,7 +316,7 @@ const PINYIN: &[(char, &str)] = &[
+     ('栏', "lan"), ('格', "ge"), ('片', "pian"), ('用', "yong"), ('画', "hua"), ('码', "ma"), ('级', "ji"),
+     ('线', "xian"), ('表', "biao"), ('视', "shi"), ('计', "ji"), ('醒', "xing"), ('钮', "niu"), ('链', "lian"),
+     ('隔', "ge"), ('频', "pin"), ('题', "ti"), ('高', "gao"), ('嵌', "qian"), ('入', "ru"), ('档', "dang"),
+-    ('网', "wang"), ('页', "ye"),
++    ('网', "wang"), ('页', "ye"), ('帖', "tie"), ('子', "zi"),
+ ];
+ 
+ /// A label in 拼音, lowercase (`表格` → `biaoge`); None when a character isn't in `PINYIN`.
+@@ -507,7 +509,7 @@ mod tests {
+             assert!(pinyin(it.label).is_some(), "{} has a character PINYIN lacks", it.label);
+         }
+         assert_eq!(pinyin("表格").as_deref(), Some("biaoge"));
+-        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库"), ("wangy", "网页视频")] {
++        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库"), ("wangy", "网页视频"), ("tiez", "X 帖子"), ("xt", "X 帖子")] {
+             let r = filter_slash(q);
+             assert!(r.iter().any(|i| SLASH_ITEMS[*i].label == want), "{q} should find {want}");
+         }
+@@ -521,7 +523,7 @@ mod tests {
+         let r = filter_slash("cy");
+         assert!(r.iter().all(|i| SLASH_ITEMS[*i].group == 1));
+         // 子页面列表 left the menu with folders (pages no longer hold pages); 嵌入文档 came (#831).
+-        assert_eq!(r.len(), 12);
++        assert_eq!(r.len(), 13);
+         assert!(filter_slash("zzz").is_empty());
+         assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
+         let r = filter_slash("list");
+diff --git a/src/editor/mod.rs b/src/editor/mod.rs
+index 5a3eed655df79b486e640ac85cf78cbcde1d3d87..c0164cfbe5d4822d154389d1fadf4b28ea56e1d3 100644
+--- a/src/editor/mod.rs
++++ b/src/editor/mod.rs
+@@ -64,6 +64,8 @@ pub(crate) mod touch;
+ pub mod view;
+ mod paste_ask;
+ mod web_video;
++#[cfg(not(any(mobile, target_family = "wasm")))]
++mod x_post;
+ 
+ /// What an editor asks of the window it is in, which it doesn't hold (`app::editor_host`, given
+ /// at the start): a board's link out followed there, and the document the window shows.
+diff --git a/src/editor/overlays.rs b/src/editor/overlays.rs
+index 1dab67bc009e4e27e2e623909f29ab9544e1185f..62c804dd236014e3981e763885653fddfd8c7aa0 100644
+--- a/src/editor/overlays.rs
++++ b/src/editor/overlays.rs
+@@ -442,6 +442,8 @@ impl Editor {
+         out.extend(self.slash_menu(window, cx));
+         out.extend(self.mention_panel(window, cx));
+         out.extend(self.ask_menu(window, cx));
++        #[cfg(not(any(mobile, target_family = "wasm")))]
++        out.extend(self.post_hints());
+         out.extend(self.callout_bar(cx));
+         out.extend(self.brush_pointer(window));
+         if let Some(t) = self.toolbar(window, cx) {
+diff --git a/src/editor/paste_ask.rs b/src/editor/paste_ask.rs
+index 2b270d089c565fddf2cfeb17d7cd46672ff6aa4d..b0289f5b9c4f1d37f87be649491a0999d3050deb 100644
+--- a/src/editor/paste_ask.rs
++++ b/src/editor/paste_ask.rs
+@@ -6,34 +6,45 @@ use crate::design::{MenuItem, Popover};
+ use crate::editor_ui::ToastKind;
+ use crate::l10n::tr;
+ use crate::model::{BlockId, BlockKind, Marks};
+-use fdl_core::web_video;
++use fdl_core::{web_video, x_post};
+ use gpui::*;
+ 
+ /// What a link can be besides a link.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+-pub enum Kind { Video }
++pub enum Kind { Video, /** x_post.rs */ Post }
+ 
+ impl Kind {
+     /// What `text` is the address of, alone in what was pasted or typed: the address as kept, and its kind.
+-    pub(super) fn of(text: &str) -> Option<(String, Kind)> { web_video::pasted(text).map(|u| (u, Kind::Video)) }
++    pub(super) fn of(text: &str) -> Option<(String, Kind)> {
++        web_video::pasted(text).map(|u| (u, Kind::Video)).or_else(|| x_post::pasted(text).map(|u| (u, Kind::Post)))
++    }
+ 
+     /// Whether this page can keep it.
+     pub(super) fn fits(self, e: &Editor) -> bool {
+-        match self { Kind::Video => cfg!(target_os = "macos") && !e.markdown && e.card.is_none() }
++        match self {
++            Kind::Video => cfg!(target_os = "macos") && !e.markdown && e.card.is_none(),
++            Kind::Post => cfg!(not(any(mobile, target_family = "wasm"))) && e.card.is_none(),
++        }
+     }
+ 
+     fn row(self) -> (&'static str, &'static str) {
+-        match self { Kind::Video => ("circle-play", tr("显示为视频", "Show as video")) }
++        match self { Kind::Video => ("circle-play", tr("显示为视频", "Show as video")), Kind::Post => ("comment", tr("保存为帖子", "Save the post")) }
+     }
+ 
+     /// Its row in a link's 更多.
+     pub(super) fn item(self) -> MenuItem {
+-        match self { Kind::Video => MenuItem::new("lc-video").icon("eye-open").label(tr("转为视频", "Show as video")) }
++        match self {
++            Kind::Video => MenuItem::new("lc-video").icon("eye-open").label(tr("转为视频", "Show as video")),
++            Kind::Post => MenuItem::new("lc-post").editor_icon("comment").label(tr("转为帖子", "Save the post")),
++        }
+     }
+ 
+     /// Said of an address the link panel can't take.
+     fn wants(self) -> &'static str {
+-        match self { Kind::Video => tr("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", "Works with video links from YouTube, Bilibili, Tencent Video and Vimeo") }
++        match self {
++            Kind::Video => tr("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", "Works with video links from YouTube, Bilibili, Tencent Video and Vimeo"),
++            Kind::Post => tr("请输入 X 上一条帖子的链接", "Enter the link of a post on X"),
++        }
+     }
+ }
+ 
+@@ -108,7 +119,13 @@ impl Editor {
+ 
+     /// The link `url` in `block`, made what it is the address of.
+     pub(super) fn turn_link(&mut self, kind: Kind, block: BlockId, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+-        match kind { Kind::Video => self.show_video(block, url, window, cx) }
++        match kind {
++            Kind::Video => self.show_video(block, url, window, cx),
++            Kind::Post => {
++                #[cfg(not(any(mobile, target_family = "wasm")))]
++                self.save_post(block, url, window, cx);
++            }
++        }
+     }
+ 
+     pub(super) fn ask_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+@@ -131,12 +148,12 @@ impl Editor {
+     }
+ }
+ 
+-#[cfg(all(test, target_os = "macos"))]
++#[cfg(test)]
+ mod tests {
+     use super::*;
+     // (`gpui::test` writes `#[test]`, which the glob would make GPUI's own)
+     use core::prelude::v1::test;
+-    const VIDEO: &str = "https://youtu.be/aqz-KE-bpKQ";
++    const POST: &str = "https://x.com/jane/status/42";
+ 
+     fn open(cx: &mut TestAppContext) -> (Entity<Editor>, &mut VisualTestContext) {
+         let doc = crate::docxml::parse("<title>T</title><p>字</p><p></p>").unwrap();
+@@ -152,18 +169,18 @@ mod tests {
+         let (e, cx) = open(cx);
+         let paste = |e: &mut Editor, i: usize, text: &str, window: &mut Window, cx: &mut Context<Editor>| { let b = e.core.doc.blocks[i].id; e.core.sel = Selection::caret(Pos::new(b, e.core.text_of(b).unwrap().len())); e.paste_asking(Some(text), window, cx) };
+         e.update_in(cx, |e, window, cx| {
+-            assert!(!paste(e, 0, VIDEO, window, cx), "after words it is a plain paste");
++            assert!(!paste(e, 0, POST, window, cx), "after words it is a plain paste");
+             assert!(!paste(e, 1, "https://example.com", window, cx));
+-            assert!(!paste(e, 1, &format!("{VIDEO} {VIDEO}"), window, cx));
+-            assert!(paste(e, 1, VIDEO, window, cx));
++            assert!(!paste(e, 1, &format!("{POST} {POST}"), window, cx));
++            assert!(paste(e, 1, POST, window, cx));
+             let t = &e.core.doc.blocks[1].text;
+-            assert_eq!((t.text.as_str(), t.runs[0].marks.link.as_deref()), (VIDEO, Some(VIDEO)));
+-            assert!(e.asking().is_some_and(|a| a.kind == Kind::Video && !a.other));
++            assert_eq!((t.text.as_str(), t.runs[0].marks.link.as_deref()), (POST, Some(POST)));
++            assert!(e.asking().is_some_and(|a| a.kind == Kind::Post && !a.other));
+             // Enter at once: the page's own
+             assert!(!e.ask_key(&ListKey::Enter, window, cx));
+             assert!(e.asking().is_none());
+             e.core.undo();
+-            assert!(paste(e, 1, VIDEO, window, cx));
++            assert!(paste(e, 1, POST, window, cx));
+             assert!(e.ask_key(&ListKey::Down, window, cx) && e.asking().unwrap().other);
+             assert!(e.ask_key(&ListKey::Down, window, cx) && !e.asking().unwrap().other);
+             // the caret gone from behind the link: no question
+@@ -173,6 +190,7 @@ mod tests {
+         });
+     }
+ 
++    #[cfg(target_os = "macos")]
+     #[gpui::test]
+     fn a_video_is_one_when_asked_for(cx: &mut TestAppContext) {
+         let (e, cx) = open(cx);
+diff --git a/src/editor/render.rs b/src/editor/render.rs
+index 087916626568232459060d7880d1349fc4059ab1..e740d49d0e4ff49d69a85e8a7625ccc6c482b30d 100644
+--- a/src/editor/render.rs
++++ b/src/editor/render.rs
+@@ -2541,6 +2541,8 @@ impl Editor {
+         if self.html_focus.as_ref().is_some_and(|f| !f.is_focused(window)) { self.html_focus = None; }
+         if let Some(page) = self.html_page(window, cx) { return page }
+         self.keep_videos(window, cx);
++        #[cfg(not(any(mobile, target_family = "wasm")))]
++        self.take_waiting_posts(window, cx);
+         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+         if let Some(page) = self.pdf_page(window, cx) { return page }
+         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+diff --git a/src/editor/view.rs b/src/editor/view.rs
+index 79c68708cf01be8b9b336210dc3b90d4e93ab906..83bfd5e4f75996049bd4636f09f9b3f29512e379 100644
+--- a/src/editor/view.rs
++++ b/src/editor/view.rs
+@@ -454,6 +454,8 @@ pub struct Editor {
+     pub(super) source_index: Option<Box<super::html_preview::Source>>,
+     pub(super) html_views: super::html_preview::Views,
+     pub(super) asks: super::paste_ask::Asks,
++    #[cfg(not(any(mobile, target_family = "wasm")))]
++    pub(super) posts: super::x_post::Posts,
+     pub(super) videos: super::web_video::VideoUi,
+     pub(super) html_hover: Option<BlockId>,
+     pub(super) html_armed: Option<BlockId>,
+@@ -902,6 +904,8 @@ impl Editor {
+             source_index: None,
+             html_views: Default::default(),
+             asks: Default::default(),
++            #[cfg(not(any(mobile, target_family = "wasm")))]
++            posts: Default::default(),
+             videos: Default::default(),
+             html_hover: None,
+             html_armed: None,
+@@ -1637,6 +1641,7 @@ impl Editor {
+                 self.core.select_block(id);
+             }
+             SlashKind::WebVideo => self.ask_address(super::paste_ask::Kind::Video, window, cx),
++            SlashKind::XPost => self.ask_address(super::paste_ask::Kind::Post, window, cx),
+             SlashKind::Countdown => {
+                 let nid = self.core.insert_block(Block::new(BlockKind::Countdown(Default::default()), RichText::default()));
+                 let p = self.core.ensure_paragraph_after(nid);
+diff --git a/src/editor/x_post/client.rs b/src/editor/x_post/client.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..93df1b8d0392c627d55352b8e9ff33302f290d23
+--- /dev/null
++++ b/src/editor/x_post/client.rs
+@@ -0,0 +1,289 @@
++//! Getting a post and its files. FxEmbed is asked what the post says (no account, no key); pictures and videos come
++//! from X's own servers. Nothing is put beside the note before all of it has come, and what was put there goes
++//! again unless the note takes it (`Files`).
++use crate::l10n::tr;
++use crate::model::{Block, BlockKind, FileBlock, FileView, Marks, RichText};
++use fdl_core::remote::{Response, UreqHttp};
++use fdl_core::{vfs, x_post::{self, Media, Post}};
++use std::io::Write;
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++use std::time::Duration;
++
++/// A video is taken in pieces of this, so a slow connection needn't bring it all within one request's time.
++const PIECE: u64 = 4 << 20;
++/// Larger than this, a smaller size of the video is taken, or only its cover.
++const MOST: u64 = 500 << 20;
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) enum Fail { Gone, Offline, Status(u16), File, Disk }
++
++impl Fail {
++    pub(super) fn message(self) -> String {
++        match self {
++            Fail::Gone => tr("帖子已删除或不公开", "The post was deleted or isn’t public").into(),
++            Fail::Offline => tr("连接不上 FxEmbed，请检查网络", "Can’t reach FxEmbed. Check your connection.").into(),
++            Fail::Status(n) => format!("{} ({n})", tr("FxEmbed 没有正常返回，请稍后再试", "FxEmbed didn’t answer properly. Try again later.")),
++            Fail::File => tr("帖子里的图片或视频下载失败，请重试", "A picture or video in the post didn’t download. Try again.").into(),
++            Fail::Disk => tr("写入文件失败", "The files couldn’t be written").into(),
++        }
++    }
++}
++
++/// Files put beside a note; removed again when dropped, unless the note took them.
++#[derive(Debug, Default)]
++pub(super) struct Files(Vec<PathBuf>);
++
++impl Files { pub(super) fn keep(mut self) { self.0.clear() } }
++
++impl Drop for Files {
++    fn drop(&mut self) {
++        for f in &self.0 {
++            let _ = vfs::remove_file(f);
++            // (a video's own folder, `store_video`)
++            if let Some(d) = f.parent().filter(|d| d.parent().is_some_and(|p| p.ends_with("files"))) { let _ = vfs::remove_dir(d); }
++        }
++    }
++}
++
++#[derive(Debug)]
++pub(super) struct Saved { pub post: Post, pub files: Files }
++
++/// Where the files go.
++pub(super) struct Place { pub assets: PathBuf, /** A Markdown note's folder: it keeps a video as a link to its file. */ pub markdown: Option<PathBuf> }
++
++pub(super) struct Client { api: String, servers: Vec<String>, http: UreqHttp }
++
++/// The app's client. `QUIET_MD_X_URL`: a server standing in for FxEmbed and X, for UI scripts.
++pub(super) fn app() -> &'static Client {
++    static APP: OnceLock<Client> = OnceLock::new();
++    APP.get_or_init(|| match if cfg!(feature = "devtools") { std::env::var("QUIET_MD_X_URL").ok().filter(|u| !u.is_empty()) } else { None } {
++        Some(u) => Client::at(&u),
++        None => Client { api: x_post::API.into(), servers: x_post::SERVERS.map(String::from).to_vec(), http: UreqHttp::new(None) },
++    })
++}
++
++/// A file on its way: removed when dropped.
++struct Part(PathBuf);
++impl Drop for Part { fn drop(&mut self) { let _ = vfs::remove_file(&self.0); } }
++
++enum Got { Picture(Vec<u8>), Video(Part) }
++
++impl Client {
++    fn at(server: &str) -> Client { Client { api: server.into(), servers: vec![format!("{server}/")], http: UreqHttp::local() } }
++
++    fn get(&self, url: &str, headers: Vec<(String, String)>, within: u64) -> Result<Response, Fail> {
++        self.http.get_before(url, headers, web_time::Instant::now() + Duration::from_secs(within)).map_err(|_| Fail::Offline)
++    }
++
++    /// The post at `url` with its files, put where `place` says.
++    pub(super) fn save(&self, url: &str, place: &Place) -> Result<Saved, Fail> {
++        let mut post = self.ask(&x_post::id(url).ok_or(Fail::Gone)?)?;
++        let mut all = post.files();
++        let got: Vec<Result<Got, Fail>> = std::thread::scope(|s| {
++            let each: Vec<_> = all.iter().map(|(_, m)| { let m: &Media = m; s.spawn(move || self.download(m)) }).collect();
++            each.into_iter().map(|t| t.join().unwrap_or(Err(Fail::File))).collect()
++        });
++        let got = got.into_iter().collect::<Result<Vec<Got>, Fail>>()?;
++        let mut files = Files::default();
++        for (i, ((name, m), got)) in all.iter_mut().zip(got).enumerate() {
++            let (block, file) = store(got, &format!("{name}-{}", i + 1), place)?;
++            files.0.push(file);
++            m.saved = Some(block);
++        }
++        drop(all);
++        Ok(Saved { post, files })
++    }
++
++    fn ask(&self, number: &str) -> Result<Post, Fail> {
++        let r = self.get(&format!("{}/2/status/{number}", self.api), vec![("Accept".into(), "application/json".into())], 40)?;
++        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
++        let servers: Vec<&str> = self.servers.iter().map(String::as_str).collect();
++        // (a post that isn't there is a 404 with an answer in it)
++        x_post::read(&v, &servers).map_err(|f| if f == x_post::Fail::Gone { Fail::Gone } else { Fail::Status(r.status) })
++    }
++
++    fn download(&self, m: &Media) -> Result<Got, Fail> {
++        for u in &m.urls {
++            if m.video {
++                let to = Part(vfs::temp_dir().join(format!("quiet-x-{}.part", uuid::Uuid::new_v4())));
++                if self.video(u, &to.0)? { return Ok(Got::Video(to)) }
++            } else if let Some(b) = self.picture(u)? { return Ok(Got::Picture(b)) }
++        }
++        m.poster.as_deref().map_or(Ok(None), |u| self.picture(u))?.map(Got::Picture).ok_or(Fail::File)
++    }
++
++    /// Once more when it fails: one dropped connection shouldn't cost the whole post.
++    fn twice(&self, url: &str, headers: &[(String, String)]) -> Result<Response, Fail> {
++        let once = || self.get(url, headers.to_vec(), 120).ok().filter(|r| matches!(r.status, 200 | 206));
++        once().or_else(once).ok_or(Fail::File)
++    }
++
++    /// The picture's bytes; None when it is larger than a note takes.
++    fn picture(&self, url: &str) -> Result<Option<Vec<u8>>, Fail> {
++        let b = self.twice(url, &[("Accept".into(), "image/jpeg,image/png,image/webp,image/gif".into())])?.body;
++        if ext(&b).is_none() { return Err(Fail::File) }
++        Ok((b.len() as u64 <= crate::pictures::MAX_BYTES).then_some(b))
++    }
++
++    /// The video into `to`, piece by piece; false when it is too big.
++    fn video(&self, url: &str, to: &Path) -> Result<bool, Fail> {
++        let mut file = std::fs::File::create(to).map_err(|_| Fail::Disk)?;
++        let mut at = 0u64;
++        loop {
++            let r = self.twice(url, &[("Range".into(), format!("bytes={at}-{}", at + PIECE - 1))])?;
++            // bytes 0-4194303/4807475; a server without pieces sends it whole
++            let total = match r.header("Content-Range").and_then(|h| h.rsplit('/').next()).and_then(|n| n.parse::<u64>().ok()) { Some(n) if r.status == 206 => n, _ if at == 0 && r.status == 200 => r.body.len() as u64, _ => return Err(Fail::File) };
++            if total > MOST { return Ok(false) }
++            if r.body.is_empty() || at == 0 && r.body.get(4..8) != Some(b"ftyp") { return Err(Fail::File) }
++            file.write_all(&r.body).map_err(|_| Fail::Disk)?;
++            at += r.body.len() as u64;
++            if at >= total { return file.flush().map(|_| true).map_err(|_| Fail::Disk) }
++        }
++    }
++}
++
++fn slashes(p: &Path) -> String { p.to_string_lossy().replace('\\', "/") }
++
++fn ext(b: &[u8]) -> Option<&'static str> {
++    use image::ImageFormat::*;
++    Some(match image::guess_format(b).ok()? { Jpeg => "jpg", Png => "png", WebP => "webp", Gif => "gif", _ => return None })
++}
++
++fn store(got: Got, name: &str, place: &Place) -> Result<(Block, PathBuf), Fail> {
++    match got {
++        Got::Picture(b) => {
++            let block = super::super::image::image_block_named(&place.assets, &b, ext(&b).ok_or(Fail::File)?, Some(name)).map_err(|_| Fail::Disk)?;
++            let BlockKind::Image { src, .. } = &block.kind else { return Err(Fail::Disk) };
++            let file = PathBuf::from(src);
++            Ok((block, file))
++        }
++        Got::Video(part) => {
++            let dir = place.assets.join("files").join(uuid::Uuid::new_v4().to_string());
++            let (name, file) = (format!("{name}.mp4"), dir.join(format!("{name}.mp4")));
++            vfs::create_dir_all(&dir).and_then(|_| vfs::copy(&part.0, &file)).map_err(|_| { let _ = vfs::remove_file(&file); let _ = vfs::remove_dir(&dir); Fail::Disk })?;
++            let block = match &place.markdown {
++                Some(note) => {
++                    let mut t = RichText::default();
++                    t.push(&name, Marks { link: Some(fdl_core::paths::relative(&slashes(note), &slashes(&file))), ..Default::default() });
++                    Block::new(BlockKind::Text, t)
++                }
++                None => Block::new(BlockKind::File(FileBlock { src_kind: "path".into(), src: file.to_string_lossy().to_string(), name, view: FileView::Preview }), RichText::default()),
++            };
++            Ok((block, file))
++        }
++    }
++}
++
++#[cfg(test)]
++pub(super) mod tests {
++    use super::*;
++    use serde_json::json;
++    use std::io::Read;
++    use std::sync::{Arc, Mutex};
++
++    pub(in super::super) fn png() -> Vec<u8> {
++        let mut b = std::io::Cursor::new(Vec::new());
++        image::RgbImage::new(40, 20).write_to(&mut b, image::ImageFormat::Png).unwrap();
++        b.into_inner()
++    }
++
++    /// Answers each request with what `f` says of its head (status, headers, body); the heads it saw.
++    fn server(f: impl Fn(&str, &str) -> (u16, String, Vec<u8>) + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let (url, seen) = (format!("http://{}", l.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
++        let (log, at) = (seen.clone(), url.clone());
++        std::thread::spawn(move || for s in l.incoming() {
++            let mut s = s.unwrap();
++            let (mut head, mut b) = (vec![], [0u8; 1]);
++            while !head.ends_with(b"\r\n\r\n") { if s.read(&mut b).unwrap_or(0) == 0 { break } head.push(b[0]) }
++            let head = String::from_utf8_lossy(&head).to_string();
++            log.lock().unwrap().push(head.clone());
++            let (status, more, body) = f(&head, &at);
++            let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n{more}\r\n", body.len());
++            let _ = s.write_all(&body);
++        });
++        (url, seen)
++    }
++
++    fn film(len: usize) -> Vec<u8> { let mut v = b"\0\0\0\x18ftypisom".to_vec(); v.extend((v.len()..len).map(|i| i as u8)); v }
++
++    /// A piece of `all`, as `Range` asks.
++    fn piece(head: &str, all: &[u8]) -> (u16, String, Vec<u8>) {
++        let Some(r) = head.lines().find_map(|l| l.to_lowercase().strip_prefix("range: bytes=").map(str::to_string)) else { return (200, String::new(), all.to_vec()) };
++        let (a, b) = r.trim().split_once('-').unwrap();
++        let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap().min(all.len() - 1));
++        (206, format!("Content-Range: bytes {a}-{b}/{}\r\n", all.len()), all[a..=b].to_vec())
++    }
++
++    fn answer(at: &str) -> Vec<u8> {
++        json!({ "code": 200, "status": { "type": "status", "id": "42", "author": { "name": "Jane", "screen_name": "jane" }, "text": "hi", "media": { "all": [
++            { "type": "photo", "url": format!("{at}/a.png?name=orig"), "width": 40, "height": 20 },
++            { "type": "photo", "url": "https://elsewhere.example/b.png", "width": 40, "height": 20 },
++            { "type": "video", "url": format!("{at}/v.mp4"), "thumbnail_url": format!("{at}/t.png"), "formats": [
++                { "container": "mp4", "bitrate": 2, "url": format!("{at}/1280x720/v.mp4") }, { "container": "mp4", "bitrate": 1, "url": format!("{at}/640x360/v.mp4") }] }] } } }).to_string().into_bytes()
++    }
++
++    fn all_files(dir: &Path) -> Vec<String> {
++        let mut out = vec![];
++        for f in vfs::read_dir(dir).into_iter().flatten().flatten() { let p = f.path(); if p.is_dir() { out.extend(all_files(&p)); out.push("/".into()) } else { out.push(p.file_name().unwrap().to_string_lossy().to_string()) } }
++        out.sort();
++        out
++    }
++
++    #[test]
++    fn a_post_comes_with_its_files_and_they_go_again_unless_kept() {
++        let dir = vfs::TestDir::new("qmd-x");
++        let all = film(PIECE as usize + 100);
++        let (url, seen) = server(move |head, at| match head.split(' ').nth(1).unwrap() { "/2/status/42" => (200, String::new(), answer(at)), p if p.ends_with(".mp4") => piece(head, &all), _ => (200, String::new(), png()) });
++        let c = Client::at(&url);
++        let place = Place { assets: dir.path().join("a b"), markdown: None };
++        let mut s = c.save("https://x.com/jane/status/42", &place).unwrap();
++        // the picture from another server was never asked for
++        let asked: Vec<String> = { let mut a: Vec<String> = seen.lock().unwrap().iter().map(|h| h.split(' ').nth(1).unwrap().to_string()).collect(); a.sort(); a };
++        assert_eq!(asked, ["/1280x720/v.mp4", "/1280x720/v.mp4", "/2/status/42", "/a.png?name=orig"]);
++        let got = s.post.files().into_iter().map(|(_, m)| m.saved.clone().unwrap()).collect::<Vec<_>>();
++        assert!(matches!(&got[0].kind, BlockKind::Image { src, .. } if src.ends_with("-jane-42-1.png")), "{got:?}");
++        let BlockKind::File(f) = &got[1].kind else { panic!("{got:?}") };
++        assert_eq!((f.name.as_str(), vfs::read(&f.src).unwrap()), ("jane-42-2.mp4", film(PIECE as usize + 100)));
++        assert_eq!(all_files(dir.path()).len(), 5);
++        drop(s);
++        assert_eq!(all_files(dir.path()).iter().filter(|f| *f != "/").count(), 0);
++        c.save("https://x.com/jane/status/42", &place).unwrap().files.keep();
++        assert_eq!(all_files(dir.path()).iter().filter(|f| *f != "/").count(), 2);
++        // a Markdown note's video is a link to the file from where the note is
++        let mut s = c.save("https://x.com/jane/status/42", &Place { assets: place.assets.clone(), markdown: Some(dir.path().join("sub")) }).unwrap();
++        let t = s.post.files()[1].1.saved.clone().unwrap().text;
++        assert!(t.text == "jane-42-2.mp4" && t.runs[0].marks.link.as_deref().unwrap().starts_with("../a b/files/"), "{t:?}");
++    }
++
++    #[test]
++    fn a_video_too_big_gives_way_to_a_smaller_one_and_then_to_its_cover() {
++        let big = |small: u64| server(move |head, at| match head.split(' ').nth(1).unwrap() {
++            "/2/status/42" => (200, String::new(), answer(at)),
++            p if p.ends_with(".mp4") => { let (s, _, b) = piece(head, &film(500)); (s, format!("Content-Range: bytes 0-499/{}\r\n", if p.contains("720") { MOST + 1 } else { small }), b) }
++            _ => (200, String::new(), png()),
++        });
++        for (small, want) in [(500, "mp4"), (MOST + 1, "png")] {
++            let dir = vfs::TestDir::new("qmd-x");
++            let c = Client::at(&big(small).0);
++            let _s = c.save("https://x.com/jane/status/42", &Place { assets: dir.path().into(), markdown: None }).unwrap();
++            assert!(all_files(dir.path()).iter().any(|f| f.ends_with(&format!("jane-42-2.{want}"))), "{:?}", all_files(dir.path()));
++        }
++    }
++
++    #[test]
++    fn what_goes_wrong_is_said_and_leaves_nothing() {
++        let dir = vfs::TestDir::new("qmd-x");
++        let place = Place { assets: dir.path().join("a"), markdown: None };
++        let save = |url: &str| Client::at(url).save("https://x.com/jane/status/42", &place).map(|_| ()).unwrap_err();
++        assert_eq!(save(&server(|_, _| (404, String::new(), b"{\"code\":404,\"status\":null}".to_vec())).0), Fail::Gone);
++        assert_eq!(save(&server(|_, _| (502, String::new(), b"<html>".to_vec())).0), Fail::Status(502));
++        assert_eq!(save("http://127.0.0.1:1"), Fail::Offline);
++        // one file missing: twice asked for, then none of it
++        let (url, seen) = server(|head, at| if head.contains("/2/status") { (200, String::new(), answer(at)) } else if head.contains(".mp4") { (403, String::new(), vec![]) } else { (200, String::new(), png()) });
++        assert_eq!(save(&url), Fail::File);
++        assert_eq!(seen.lock().unwrap().iter().filter(|h| h.contains(".mp4")).count(), 2);
++        assert!(!place.assets.exists());
++    }
++}
+diff --git a/src/editor/x_post/mod.rs b/src/editor/x_post/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..222fe6a235286b2b8bb49eb03963a6cf7a7a4389
+--- /dev/null
++++ b/src/editor/x_post/mod.rs
+@@ -0,0 +1,161 @@
++//! X 帖子: the post a link leads to, kept in the note with its pictures and videos (`fdl_core::x_post`: what it
++//! becomes). The link stays, with a word beside it, until everything has come, and the page can be written in
++//! meanwhile; the link gone by then, nothing is put in. A note closed meanwhile takes its post when next open.
++mod client;
++
++use super::{core::{EditKind, Pos}, overlays::at, view::Editor};
++use crate::design::{Spinner, Toast, ToastTone, color};
++use crate::l10n::tr;
++use crate::model::{Block, BlockId, BlockKind, Marks, RichText};
++use client::{Fail, Place, Saved};
++use fdl_core::x_post;
++use gpui::*;
++use std::cell::RefCell;
++
++/// The links whose posts are on their way.
++#[derive(Default)]
++pub struct Posts(Vec<(BlockId, String)>);
++
++struct Waiting { doc: String, url: String, saved: Saved }
++thread_local! { static WAITING: RefCell<Vec<Waiting>> = const { RefCell::new(vec![]) }; }
++
++impl Editor {
++    /// The post at `url`, the link in `block` (put there first when it isn't: 「/」 › X 帖子).
++    pub(super) fn save_post(&mut self, block: BlockId, url: &str, window: &mut Window, cx: &mut Context<Self>) {
++        let block = if self.core.has_link(block, url) { block } else {
++            let mut t = RichText::default();
++            t.push(url, Marks { link: Some(url.into()), ..Default::default() });
++            self.core.checkpoint(EditKind::Other);
++            self.core.break_coalescing();
++            let empty = self.core.block(block).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty());
++            let at = if empty { if let Some(it) = self.core.text_mut(block) { *it = t } block }
++                else { let b = Block::new(BlockKind::Text, t); let id = b.id; self.core.insert_after(block, b); id };
++            self.core.sel = super::core::Selection::caret(Pos::new(at, url.len()));
++            self.changed(window, cx);
++            at
++        };
++        window.focus(&self.focus, cx);
++        if self.posts.0.iter().any(|p| p.0 == block && p.1 == url) { return }
++        self.posts.0.push((block, url.into()));
++        cx.notify();
++        let note = cx.try_global::<crate::shared_store::SharedStore>().and_then(|s| s.file_path(&self.doc_id)).and_then(|p| p.parent().map(|p| p.to_path_buf()));
++        let place = Place { assets: self.files_dir(cx), markdown: note.filter(|_| self.markdown) };
++        let (doc, url) = (self.doc_id.clone(), url.to_string());
++        cx.spawn_in(window, async move |this, cx| {
++            let address = url.clone();
++            let mut got = Some(cx.background_spawn(async move { client::app().save(&address, &place) }).await);
++            let _ = this.update_in(cx, |e, window, cx| {
++                e.posts.0.retain(|p| !(p.0 == block && p.1 == url));
++                cx.notify();
++                match got.take() {
++                    Some(Err(f)) => e.post_failed(f, cx),
++                    Some(Ok(saved)) if e.takes_posts() => e.put_post(block, &url, saved, window, cx),
++                    later => got = later,
++                }
++            });
++            if let Some(Ok(saved)) = got {
++                WAITING.with_borrow_mut(|w| w.push(Waiting { doc, url, saved }));
++                let _ = cx.update(|_, cx| cx.refresh_windows());
++            }
++        }).detach();
++    }
++
++    /// Not while it is read only, nor in the middle of a word the input method is composing.
++    fn takes_posts(&self) -> bool { !self.read_only && self.marked.is_none() }
++
++    fn post_failed(&mut self, f: Fail, cx: &mut Context<Self>) {
++        self.toast_with(Toast::new(ToastTone::Error, tr("帖子没有保存", "The post wasn’t saved")).description(f.message()), cx);
++    }
++
++    fn put_post(&mut self, block: BlockId, url: &str, saved: Saved, window: &mut Window, cx: &mut Context<Self>) {
++        if !self.core.has_link(block, url) { return }
++        let says = x_post::Says { view: tr("在 X 上查看", "View on X"), votes: tr("{n} 票", "{n} votes"), gone: tr("引用的帖子已删除或不公开", "The quoted post was deleted or isn’t public") };
++        let card = x_post::card(saved.post, !self.core.in_columns(block) && self.core.cell_of(block).is_none(), self.markdown, &says);
++        if self.core.link_to_post(block, url, card).is_none() { return }
++        saved.files.keep();
++        self.changed_preserving_viewport(window, cx);
++    }
++
++    /// Posts that came while this note was closed, or couldn't be written in.
++    pub(super) fn take_waiting_posts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if !self.takes_posts() || !WAITING.with_borrow(|w| w.iter().any(|p| p.doc == self.doc_id)) { return }
++        cx.defer_in(window, |e, window, cx| {
++            if !e.takes_posts() { return }
++            let mine = WAITING.with_borrow_mut(|w| w.extract_if(.., |p| p.doc == e.doc_id).collect::<Vec<_>>());
++            for p in mine {
++                let block = e.core.units().iter().map(|u| u.id).find(|&id| e.core.has_link(id, &p.url));
++                if let Some(b) = block { e.put_post(b, &p.url, p.saved, window, cx) }
++            }
++        });
++    }
++
++    /// 正在保存帖子… after each link whose post is on its way.
++    pub(super) fn post_hints(&self) -> Vec<AnyElement> {
++        let vp = self.list.viewport_bounds();
++        self.posts.0.iter().filter_map(|(id, url)| {
++            if !self.core.has_link(*id, url) { return None }
++            let (p, lh) = self.point_of(Pos::new(*id, self.core.text_of(*id)?.len()))?;
++            if p.y < vp.top() || p.y + lh > vp.bottom() { return None }
++            let hint = div().h(lh).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(color::muted_foreground()).whitespace_nowrap()
++                .child(Spinner::new(12.)).child(tr("正在保存帖子…", "Saving the post…"));
++            // (a link filling its line: under its end)
++            let under = vp.right() - p.x < px(140.);
++            Some(if under { at(self.rel(point(vp.right() - px(8.), p.y + lh)), Anchor::TopRight, hint.px(px(6.)).rounded(px(4.)).bg(color::background())) }
++                else { at(self.rel(point(p.x + px(10.), p.y)), Anchor::TopLeft, hint) })
++        }).collect()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    // (`gpui::test` writes `#[test]`, which the glob would make GPUI's own)
++    use core::prelude::v1::test;
++    use crate::editor::core::Selection;
++    const URL: &str = "https://x.com/jane/status/42";
++
++    fn saved() -> Saved {
++        let v = serde_json::json!({ "status": { "type": "status", "id": "42", "author": { "screen_name": "jane" }, "text": "hello" } });
++        Saved { post: x_post::read(&v, &x_post::SERVERS).unwrap(), files: Default::default() }
++    }
++
++    fn open(cx: &mut TestAppContext) -> (Entity<Editor>, &mut VisualTestContext) {
++        let doc = crate::docxml::parse(&format!("<title>T</title><p><a href=\"{URL}\">{URL}</a></p><p>后面</p>")).unwrap();
++        cx.add_window_view(|window, cx| { let mut e = Editor::new(doc, 0, None, window, cx); e.doc_id = "waiting-test".into(); e })
++    }
++
++    /// Nothing once the link is gone; a caret elsewhere stays put.
++    #[gpui::test]
++    fn the_post_goes_where_its_link_still_is(cx: &mut TestAppContext) {
++        let (e, cx) = open(cx);
++        e.update_in(cx, |e, window, cx| {
++            let (id, after) = (e.core.doc.blocks[0].id, e.core.doc.blocks[1].id);
++            e.core.sel = Selection::caret(Pos::new(after, 3));
++            e.put_post(id, "https://x.com/jane/status/43", saved(), window, cx);
++            assert_eq!(e.core.doc.blocks.len(), 2);
++            assert!(matches!(e.core.doc.blocks[0].kind, BlockKind::Text));
++            e.put_post(id, URL, saved(), window, cx);
++            assert!(matches!(e.core.doc.blocks[0].kind, BlockKind::Callout { .. }));
++            assert_eq!(e.core.sel, Selection::caret(Pos::new(after, 3)));
++            e.core.undo();
++            assert_eq!(e.core.doc.blocks[0].text.text, URL);
++        });
++    }
++
++    /// The note was closed while its post was on its way: it goes in when the note is open again, and not before it
++    /// can be written in.
++    #[gpui::test]
++    fn a_post_waits_for_its_note(cx: &mut TestAppContext) {
++        WAITING.with_borrow_mut(|w| { w.push(Waiting { doc: "other".into(), url: URL.into(), saved: saved() }); w.push(Waiting { doc: "waiting-test".into(), url: URL.into(), saved: saved() }); });
++        let (e, cx) = open(cx);
++        e.update(cx, |e, cx| { e.read_only = true; cx.notify() });
++        cx.run_until_parked();
++        let first = |cx: &mut VisualTestContext| e.read_with(cx, |e, _| std::mem::discriminant(&e.core.doc.blocks[0].kind));
++        // (the first frame may have come before it was locked)
++        WAITING.with_borrow_mut(|w| if !w.iter().any(|p| p.doc == "waiting-test") { w.clear(); });
++        e.update(cx, |e, cx| { e.read_only = false; cx.notify() });
++        cx.run_until_parked();
++        assert_eq!(first(cx), std::mem::discriminant(&BlockKind::Callout { emoji: String::new(), bg: None, border: None, text_color: None, md: None }));
++        WAITING.with_borrow_mut(|w| { assert!(w.iter().all(|p| p.doc == "other")); w.clear() });
++    }
++}
+diff --git a/src/l10n/en.rs b/src/l10n/en.rs
+index 3567c33e02c3602927f072e79a4dd50e2951cfc7..0411c085eae0b7eba637483880518f79038541e2 100644
+--- a/src/l10n/en.rs
++++ b/src/l10n/en.rs
+@@ -116,6 +116,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
+         "选择语言" => "Choose language",
+         "视频或文件" => "Video or file",
+         "网页视频" => "Web video",
++        "X 帖子" => "X post",
+         "清除格式" => "Clear formatting",
+         "转换为" => "Turn into",
+         "向上插入" => "Insert above",
+diff --git a/src/l10n/strings/mod.rs b/src/l10n/strings/mod.rs
+index bc189f3e93c310f1047e9ecbdba4ee7a70318752..891d3f98a2dffb1854c9692156d82c0c164daf80 100644
+--- a/src/l10n/strings/mod.rs
++++ b/src/l10n/strings/mod.rs
+@@ -16,6 +16,7 @@ mod core;
+ mod common;
+ mod unsplash;
+ mod web_video;
++mod x_post;
+ 
+ /// A Chinese key and its translations in [`LANGS`]'s order, "" where there is none yet.
+ pub type Row = (&'static str, [&'static str; 8]);
+@@ -24,7 +25,7 @@ pub type Row = (&'static str, [&'static str; 8]);
+ pub const LANGS: [&str; 8] = ["zh-TW", "ja", "ko", "fr", "es", "ar", "tr", "vi"];
+ /// Every feature's strings, in this order. A text two templates fit (`refill_any` takes the first:
+ /// `{} 项`, `这 {} 项`) has them both in `common`, in the order the tables always had them.
+-pub const ALL: [&[Row]; 14] = [common::STRINGS, shell::STRINGS, folders::STRINGS, editor::STRINGS, table::STRINGS, board::STRINGS, sync::STRINGS, files::STRINGS, mobile_web::STRINGS, agent::STRINGS, design::STRINGS, core::STRINGS, unsplash::STRINGS, web_video::STRINGS];
++pub const ALL: [&[Row]; 15] = [common::STRINGS, shell::STRINGS, folders::STRINGS, editor::STRINGS, table::STRINGS, board::STRINGS, sync::STRINGS, files::STRINGS, mobile_web::STRINGS, agent::STRINGS, design::STRINGS, core::STRINGS, unsplash::STRINGS, web_video::STRINGS, x_post::STRINGS];
+ 
+ /// The strings of the language at `i` in [`LANGS`].
+ pub fn of(i: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
+diff --git a/src/l10n/strings/x_post.rs b/src/l10n/strings/x_post.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..554e5307ee73d6a52b2ca1560df828dc00dc0cd5
+--- /dev/null
++++ b/src/l10n/strings/x_post.rs
+@@ -0,0 +1,17 @@
++//! X 帖子: the Chinese key, then 繁體中文, 日本語, 한국어, Français, Español, العربية, Türkçe, Tiếng Việt.
++pub(super) const STRINGS: &[super::Row] = &[
++    ("X 帖子", ["X 貼文", "X のポスト", "X 게시물", "Post X", "Publicación de X", "منشور X", "X gönderisi", "Bài đăng X"]),
++    ("保存为帖子", ["儲存為貼文", "ポストを保存", "게시물 저장", "Enregistrer le post", "Guardar la publicación", "حفظ المنشور", "Gönderiyi kaydet", "Lưu bài đăng"]),
++    ("转为帖子", ["轉為貼文", "ポストを保存", "게시물 저장", "Enregistrer le post", "Guardar la publicación", "حفظ المنشور", "Gönderiyi kaydet", "Lưu bài đăng"]),
++    ("请输入 X 上一条帖子的链接", ["請輸入 X 上一則貼文的連結", "X のポストのリンクを入力してください", "X 게시물의 링크를 입력하세요", "Saisissez le lien d’un post sur X", "Introduce el enlace de una publicación de X", "أدخل رابط منشور على X", "X’teki bir gönderinin bağlantısını girin", "Nhập liên kết của một bài đăng trên X"]),
++    ("正在保存帖子…", ["正在儲存貼文…", "ポストを保存しています…", "게시물을 저장하는 중…", "Enregistrement du post…", "Guardando la publicación…", "جارٍ حفظ المنشور…", "Gönderi kaydediliyor…", "Đang lưu bài đăng…"]),
++    ("帖子没有保存", ["貼文沒有儲存", "ポストを保存できませんでした", "게시물을 저장하지 못했습니다", "Le post n’a pas été enregistré", "La publicación no se ha guardado", "لم يُحفظ المنشور", "Gönderi kaydedilemedi", "Chưa lưu được bài đăng"]),
++    ("帖子已删除或不公开", ["貼文已刪除或未公開", "ポストは削除されたか、公開されていません", "게시물이 삭제되었거나 비공개입니다", "Le post a été supprimé ou n’est pas public", "La publicación se eliminó o no es pública", "حُذف المنشور أو أنه غير عام", "Gönderi silinmiş veya herkese açık değil", "Bài đăng đã bị xóa hoặc không công khai"]),
++    ("引用的帖子已删除或不公开", ["引用的貼文已刪除或未公開", "引用されたポストは削除されたか、公開されていません", "인용된 게시물이 삭제되었거나 비공개입니다", "Le post cité a été supprimé ou n’est pas public", "La publicación citada se eliminó o no es pública", "حُذف المنشور المقتبس أو أنه غير عام", "Alıntılanan gönderi silinmiş veya herkese açık değil", "Bài đăng được trích dẫn đã bị xóa hoặc không công khai"]),
++    ("连接不上 FxEmbed，请检查网络", ["連不上 FxEmbed，請檢查網路", "FxEmbed に接続できません。ネットワークを確認してください", "FxEmbed에 연결할 수 없습니다. 네트워크를 확인하세요", "Impossible de joindre FxEmbed. Vérifiez votre connexion.", "No se puede conectar con FxEmbed. Comprueba tu conexión.", "تعذّر الوصول إلى FxEmbed. تحقق من اتصالك.", "FxEmbed’e ulaşılamıyor. Bağlantınızı kontrol edin.", "Không kết nối được FxEmbed. Hãy kiểm tra mạng."]),
++    ("FxEmbed 没有正常返回，请稍后再试", ["FxEmbed 沒有正常回應，請稍後再試", "FxEmbed が正しく応答しませんでした。後でもう一度お試しください", "FxEmbed가 제대로 응답하지 않았습니다. 나중에 다시 시도하세요", "FxEmbed n’a pas répondu correctement. Réessayez plus tard.", "FxEmbed no respondió correctamente. Inténtalo más tarde.", "لم يستجب FxEmbed بشكل صحيح. حاول لاحقًا.", "FxEmbed düzgün yanıt vermedi. Daha sonra tekrar deneyin.", "FxEmbed không phản hồi đúng. Hãy thử lại sau."]),
++    ("帖子里的图片或视频下载失败，请重试", ["貼文裡的圖片或影片下載失敗，請重試", "ポストの画像または動画をダウンロードできませんでした。もう一度お試しください", "게시물의 사진이나 동영상을 내려받지 못했습니다. 다시 시도하세요", "Une image ou une vidéo du post n’a pas pu être téléchargée. Réessayez.", "No se pudo descargar una imagen o un vídeo de la publicación. Inténtalo de nuevo.", "تعذّر تنزيل صورة أو فيديو من المنشور. حاول مجددًا.", "Gönderideki bir resim veya video indirilemedi. Tekrar deneyin.", "Không tải được ảnh hoặc video trong bài đăng. Hãy thử lại."]),
++    ("写入文件失败", ["寫入檔案失敗", "ファイルを書き込めませんでした", "파일을 쓰지 못했습니다", "Impossible d’écrire les fichiers", "No se pudieron escribir los archivos", "تعذّرت كتابة الملفات", "Dosyalar yazılamadı", "Không ghi được tệp"]),
++    ("在 X 上查看", ["在 X 上查看", "X で見る", "X에서 보기", "Voir sur X", "Ver en X", "عرض على X", "X’te görüntüle", "Xem trên X"]),
++    ("{n} 票", ["{n} 票", "{n} 票", "{n}표", "{n} votes", "{n} votos", "{n} صوت", "{n} oy", "{n} phiếu"]),
++];

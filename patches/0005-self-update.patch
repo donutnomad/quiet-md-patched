@@ -1,8 +1,8 @@
 diff --git a/src/main.rs b/src/main.rs
-index 049aaeb622f50797c2c3c4c8d7fb77db2db75175..3eeae97dd456cbe7bbb19cf024e412edc8a45472 100644
+index c6d75f696369d52cc7600991701e5bcd297ee741..f717581ac0e853e012d67097205721d0e1c72a65 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -212,6 +212,7 @@ mod tree;
+@@ -213,6 +213,7 @@ mod tree;
  mod entries;
  mod tree_writes;
  mod ui;
@@ -57,10 +57,10 @@ index 0000000000000000000000000000000000000000..a5db045c4bfaa905003ac50b91d1ae4a
 +    }
 +}
 diff --git a/src/settings/view.rs b/src/settings/view.rs
-index 60745a8d4e2dc60982266bfa07286b9bbb96a46c..ed81b0bbd4be0d04631308e293209e2d561ad81b 100644
+index 64cb342ee14f118532cad5041aae4d1032c5ed6b..6a57e676d48a5512588bc6cb8e8cc1a69a54d390 100644
 --- a/src/settings/view.rs
 +++ b/src/settings/view.rs
-@@ -1378,7 +1378,7 @@ impl SettingsView {
+@@ -1383,7 +1383,7 @@ impl SettingsView {
          div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap)).child(div().w_full().pt(px(24.)).flex().flex_col().items_center().gap(px(10.))
              .child(img(about_icon()).size(px(88.)))
              .child(div().text_size(px(20.)).line_height(px(26.)).font_weight(FontWeight::SEMIBOLD).child("Quiet"))
@@ -70,7 +70,7 @@ index 60745a8d4e2dc60982266bfa07286b9bbb96a46c..ed81b0bbd4be0d04631308e293209e2d
                  // the same line on every platform (the user, 2026-12-18)
                  .child(tr("轻量、美观、高性能的本地笔记，为人与 Agent 协作而生。", "Beautiful, lightweight, high-performance local notes, made for people and agents to work together."))))
 diff --git a/src/update.rs b/src/update.rs
-index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31adabc22764 100644
+index 587550d3071e74e13f8040a2f94b9cd265ea3d56..8944af93ba29ce3d873ac30765516db822e9540d 100644
 --- a/src/update.rs
 +++ b/src/update.rs
 @@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
@@ -124,7 +124,7 @@ index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31ad
      let Some(u) = cx.try_global::<Updater>() else { return false };
      let waiting = u.forced.is_some() && !matches!(u.state, State::Downloading(_) | State::Ready(..) | State::Installing(_));
      policy_due_of(crate::prefs::prefs().auto_update, u.policy_busy, waiting, u.policy_last.map(|t| t.elapsed()))
-@@ -648,7 +652,7 @@ fn fetch_required() -> Result<Required, Error> {
+@@ -652,7 +656,7 @@ fn fetch_required() -> Result<Required, Error> {
          Err(e) => Some(std::fs::read(policy_cache()).ok().and_then(|b| verify_policy(&b, &key)).ok_or(Error::Failed(e))?),
      };
      let Some(policy) = policy else { return Ok(Required::None) };
@@ -133,7 +133,7 @@ index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31ad
      let manifest = match read_manifest(platform) {
          Ok(m) if !offers(&m, &min) => {
              crate::logging::write(&format!("update policy: requires {min} but the newest package is {}; nothing forced", m.version));
-@@ -720,7 +724,8 @@ fn supported() -> bool {
+@@ -724,7 +728,8 @@ fn supported() -> bool {
          // The updater probes this on a background thread at startup; the changelog asks while
          // drawing each rollback row. Don't run codesign again on every scroll frame.
          static RELEASE_SIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -143,7 +143,7 @@ index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31ad
      }
      #[cfg(target_os = "windows")]
      { std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("unins000.exe").is_file())).unwrap_or(false) }
-@@ -734,7 +739,7 @@ fn supported() -> bool {
+@@ -738,7 +743,7 @@ fn supported() -> bool {
  fn fetch_manifest() -> Result<Option<Manifest>, Error> {
      if !supported() { return Err(Error::Unsupported) }
      let m = read_manifest(platform().unwrap()).map_err(Error::Failed)?;
@@ -152,7 +152,7 @@ index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31ad
  }
  
  /// The newest version on offer, validated, whichever it is.
-@@ -816,9 +821,9 @@ fn stage(m: &Manifest, download: bool) -> Result<PathBuf, String> {
+@@ -820,9 +825,9 @@ fn stage(m: &Manifest, download: bool) -> Result<PathBuf, String> {
              // Quiet.app from 0.2.1 on; the zip keeps the old quiet.md.app so 0.2.0 and earlier still update.
              let app = ["Quiet.app", "quiet.md.app"].map(|n| unpacked.join(n)).into_iter().find(|a| a.is_dir()).ok_or_else(|| failed("bundle"))?;
              run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app)).map_err(|_| failed("codesign"))?;
@@ -164,7 +164,7 @@ index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31ad
              warm(&app.join("Contents/MacOS/quiet_md"));
              Ok(app)
          })();
-@@ -908,7 +913,7 @@ fn stage_package(m: &Manifest, dir: &Path, name: &str, key: &minisign_verify::Pu
+@@ -912,7 +917,7 @@ fn stage_package(m: &Manifest, dir: &Path, name: &str, key: &minisign_verify::Pu
  /// download, no connection needed.
  fn staged() -> Option<(Manifest, PathBuf)> {
      let platform = platform()?;
@@ -173,7 +173,7 @@ index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31ad
      validate(&m, platform, override_url().is_some()).ok()?;
      stage(&m, false).ok().map(|path| (m, path))
  }
-@@ -924,7 +929,7 @@ fn newest_staged(root: &Path, current: &str) -> Option<Manifest> {
+@@ -928,7 +933,7 @@ fn newest_staged(root: &Path, current: &str) -> Option<Manifest> {
  /// At launch: only the newest version later than this one stays; in it, and
  /// everywhere, what a copy no longer running left (partial downloads, an
  /// unpacked app) goes. A running copy's own files stay, whatever their version.
@@ -182,7 +182,7 @@ index f489ce002860298684f956e0d5c1f5be1a3bf984..f86c66627e1074332a9aab3d450a31ad
  
  fn tidy_in(root: &Path, current: &str, alive: impl Fn(u32) -> bool) {
      let keep = newest_staged(root, current).map(|m| m.version);
-@@ -974,6 +979,7 @@ fn download_verified(m: &Manifest, name: &str, key: &minisign_verify::PublicKey,
+@@ -978,6 +983,7 @@ fn download_verified(m: &Manifest, name: &str, key: &minisign_verify::PublicKey,
          let bytes = std::fs::read(part).map_err(|e| e.to_string())?;
          match wrong(&bytes) { None => return Ok(()), Some(w) => what = w }
      }

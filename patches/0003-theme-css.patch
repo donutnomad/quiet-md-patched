@@ -1,8 +1,8 @@
 diff --git a/src/settings.rs b/src/settings.rs
-index 27ae9e8e0f82a6f01983e128261d8550a9b76cd9..d4b2574b79b08b0ead79a88fca6c7bf5deddc905 100644
+index a6fb92690806944aa8418b78698a94869fba5906..fb54e07a66ecd4dc8bd4e191a9feea642ba32ab9 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -163,9 +163,8 @@ impl Page {
+@@ -164,9 +164,8 @@ impl Page {
  /// sits by 关于, which says where updates stand.
  pub(crate) const NAV: [Option<Page>; 10] = [Some(Page::General), Some(Page::Appearance), Some(Page::Editing), Some(Page::Agents), Some(Page::Shortcuts), Some(Page::Sync), Some(Page::Privacy), None, Some(Page::Changelog), Some(Page::About)];
  

@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 8181bd4b4245a63f3d995ec4968aa36fb5fd36a5..0144d73d0e0935c54d4b7723a5b1ce912b6d0dd0 100644
+index 8b4e8290733d4b115bb9064fb26ac988a9842aa4..45ced5210764c803e4a5153be85e8c256a4aa393 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -2831,6 +2831,7 @@ impl Workspace {
+@@ -2868,6 +2868,7 @@ impl Workspace {
                  }
              }
              Ask::RemoveUnused(root, files) => self.confirm = Some(Confirm::RemoveUnused(root.clone(), files.clone())),
@@ -864,7 +864,7 @@ index 0000000000000000000000000000000000000000..e39079b11c448c8f6c34ef197fde082a
 +    }
 +}
 diff --git a/src/editor/view.rs b/src/editor/view.rs
-index 21015acab268ef1bfe030cd04c6733ae6226376c..86beca27800a0e1acf28d71dea445218a792e870 100644
+index 515f4a329d5228b263b586808dfa5d6ce2fa2943..715659267ff801bc219a0c126698e15e2fe77352 100644
 --- a/src/editor/view.rs
 +++ b/src/editor/view.rs
 @@ -164,9 +164,9 @@ pub enum Menu {
@@ -928,7 +928,7 @@ index 0000000000000000000000000000000000000000..45cb3e71443e9f13e208a0e8d0c8451d
 +    ("新应用每小时 50 次。", ["新應用程式每小時 50 次。", "新しいアプリは1時間に50回です。", "새 앱은 시간당 50회입니다.", "50 par heure pour une nouvelle application.", "50 por hora para una aplicación nueva.", "50 في الساعة للتطبيق الجديد.", "Yeni bir uygulama için saatte 50.", "50 lượt mỗi giờ với ứng dụng mới."]),
 +];
 diff --git a/src/settings.rs b/src/settings.rs
-index d4b2574b79b08b0ead79a88fca6c7bf5deddc905..2162c50ba28fe1ee1c02d4df1ffac8dabb52e431 100644
+index fb54e07a66ecd4dc8bd4e191a9feea642ba32ab9..68409bd650ceba18e08c98a1b480a235ecfcd024 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
 @@ -15,6 +15,8 @@ pub(crate) mod view;
@@ -1012,7 +1012,7 @@ index 0000000000000000000000000000000000000000..e919d39303800d064e92a9694bdd1c68
 +    }
 +}
 diff --git a/src/settings/view.rs b/src/settings/view.rs
-index a49dec192ee5a9ec910c04310a6378c68348f7fb..60745a8d4e2dc60982266bfa07286b9bbb96a46c 100644
+index dd53d61e7b04dca1d1963b577f4b22e4503d1ba2..64cb342ee14f118532cad5041aae4d1032c5ed6b 100644
 --- a/src/settings/view.rs
 +++ b/src/settings/view.rs
 @@ -798,7 +798,7 @@ impl SettingsView {
@@ -1024,7 +1024,7 @@ index a49dec192ee5a9ec910c04310a6378c68348f7fb..60745a8d4e2dc60982266bfa07286b9b
              Page::Shortcuts => self.shortcut_settings(cx),
              Page::Sync => self.sync_page(cx),
              Page::Agents => super::agent::page(cx),
-@@ -896,7 +896,7 @@ impl SettingsView {
+@@ -899,7 +899,7 @@ impl SettingsView {
      }
  
      /// 网络与隐私: everything that may go over the network on its own (split off 通用, 2026-12-04).
@@ -1033,7 +1033,7 @@ index a49dec192ee5a9ec910c04310a6378c68348f7fb..60745a8d4e2dc60982266bfa07286b9b
          let p = prefs();
          div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
              .child(group("group-privacy", None, [
-@@ -913,6 +913,13 @@ impl SettingsView {
+@@ -916,6 +916,13 @@ impl SettingsView {
              ].into_iter().flatten().collect()))
              // 网络代理: every request Quiet makes on its own goes through it (moved here from 同步, 2026-12-08)
              .when(!cfg!(target_family = "wasm") && !cfg!(target_os = "ios"), |d| d.child(self.proxy_group(cx)))
