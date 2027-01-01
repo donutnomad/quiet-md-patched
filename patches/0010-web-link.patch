@@ -1,0 +1,2432 @@
+diff --git a/crates/core/src/clip_html.rs b/crates/core/src/clip_html.rs
+index 524bc3c07ee092e379da37d3e917ef77dda11e21..6f764d2ade0f18d3524def706b0bf9f0037ed223 100644
+--- a/crates/core/src/clip_html.rs
++++ b/crates/core/src/clip_html.rs
+@@ -226,7 +226,7 @@ fn inline(t: &RichText) -> String {
+                 InlineKind::Footnote(id) => { for _ in t.text[r].chars() { let _ = write!(out, "<sup>{}</sup>", esc(id)); } continue }
+                 _ => {
+                     let (text, link) = crate::docxml::raw_summary(&obj.xml);
+-                    match link.filter(|l| matches!(obj.kind, InlineKind::Button(_)) && crate::paste::link_ok(l)) {
++                    match link.filter(|l| obj.is_link() && crate::paste::link_ok(l)) {
+                         Some(l) => { let _ = write!(out, "<a href=\"{}\">{}</a>", esc(&l), esc(&text)); continue }
+                         None => text,
+                     }
+diff --git a/crates/core/src/editor/core.rs b/crates/core/src/editor/core.rs
+index d2aa57984bd4b19f270fcd312e34681c1299aa3d..ac405ee1252b7e90312da704609de3893eaf06d6 100644
+--- a/crates/core/src/editor/core.rs
++++ b/crates/core/src/editor/core.rs
+@@ -1157,7 +1157,14 @@ impl Core {
+         let index = block_index(&self.doc);
+         let mut markers = None;
+         let mut out = String::new();
+-        for u in us[si..=ei.max(si)].iter().filter(|u| u.text) {
++        for u in &us[si..=ei.max(si)] {
++            if !u.text {
++                if copying && let Some(t) = index.get(&u.id).and_then(|b| b.kind.bookmark_words()) {
++                    if !out.is_empty() { out.push('\n'); }
++                    out.push_str(&t);
++                }
++                continue
++            }
+             let Some(t) = (if u.id == TITLE { Some(&self.doc.title) } else { index.get(&u.id).map(|b| &b.text) }) else { continue };
+             let a = if u.id == s.block { s.offset } else { 0 };
+             let b = if u.id == e.block { e.offset } else { t.len() };
+@@ -1436,7 +1443,7 @@ impl Core {
+             each_block(std::slice::from_ref(b), &mut |b| {
+                 hit |= match &b.kind {
+                     BlockKind::Image { src, .. } | BlockKind::File(FileBlock { src, .. }) => moved(src).is_some(),
+-                    _ => false,
++                    k => k.bookmark_image().is_some_and(|s| moved(&s).is_some()),
+                 } || b.text.runs.iter().any(|r| r.marks.inline.as_ref().and_then(Inline::file).is_some_and(|f| moved(&f.src).is_some()));
+             });
+             hit
+@@ -1483,7 +1490,7 @@ impl Core {
+                     BlockKind::Image { src, .. } | BlockKind::File(FileBlock { src, .. }) => out.push(src.clone()),
+                     BlockKind::DataTable(t) => out.push(t.src.clone()),
+                     BlockKind::Board(board) => out.extend(board.files.values().filter_map(|f| f.path.clone())),
+-                    _ => {}
++                    k => out.extend(k.bookmark_image()),
+                 }
+                 links(&b.text, out);
+             });
+@@ -5334,6 +5341,7 @@ impl Core {
+                             out.push(format!("{}{line}", "  ".repeat(depth)));
+                         }
+                     }
++                    if let Some(t) = b.kind.bookmark_words() { out.extend(t.lines().map(|l| format!("{}{l}", "  ".repeat(depth)))); }
+                     if let BlockKind::Table(t) = &b.kind {
+                         for (_, _, c) in t.cells() {
+                             flat(&c.blocks, depth, out);
+diff --git a/crates/core/src/editor/fuzz_tests.rs b/crates/core/src/editor/fuzz_tests.rs
+index 81f649a3f2f82a4e3575415a1bdfae24048c9fbd..bcdab436a3a84a323c1901155aab458e9c616cf0 100644
+--- a/crates/core/src/editor/fuzz_tests.rs
++++ b/crates/core/src/editor/fuzz_tests.rs
+@@ -494,7 +494,28 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
+ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
+     let us = c.units();
+     let any = |rng: &mut Rng| rng.pick(&us).id;
+-    match rng.below(44) {
++    match rng.below(45) {
++        // a web page's link as its 提及 or 书签, and back
++        44 => {
++            let cards = visible(c, |b| crate::web_link::bookmarked(&b.kind).is_some());
++            if let Some(&id) = cards.get(rng.below(cards.len().max(1))).filter(|_| rng.chance(40)) {
++                let mention = rng.chance(50);
++                return format!("bookmark_to_words({id:?}, {mention}) = {}", c.bookmark_to_words(id, mention))
++            }
++            let all = objects(c, |k| matches!(k, InlineKind::Other { tag } if tag == "a"));
++            if let Some(&p) = all.get(rng.below(all.len().max(1))).filter(|_| rng.chance(40)) { return format!("mention_to_link({p:?}) = {}", c.mention_to_link(p).is_some()) }
++            let id = any(rng);
++            let p = crate::web_link::Page { url: "https://example.com/a?b=1&c".into(), title: rng.pick(&["标题 & more", ""]).to_string(), icon: "data:image/png;base64,AA==".into(), ..Default::default() };
++            if rng.chance(50) && !c.is_code(id) && id != TITLE && let Some(n) = c.text_of(id).map(|t| t.len()) {
++                c.checkpoint(EditKind::Other);
++                c.break_coalescing();
++                let at = if rng.chance(50) { 0 } else { n };
++                if let Some(t) = c.text_mut(id) { t.replace(at..at, &crate::web_link::address(&p.url)) }
++            }
++            if rng.chance(40) { return format!("link_to_bookmark({id:?}) = {:?}", c.link_to_bookmark(id, &p)) }
++            let (at, md) = (rng.below(20), rng.chance(20));
++            format!("link_to_mention({id:?}, {at}, {md}) = {}", c.link_to_mention(id, at, &p, md))
++        }
+         // X 帖子: a card in place of a link, asked for a while ago; shown as one line, and whole again
+         43 => {
+             let cards = visible(c, Block::is_post);
+diff --git a/crates/core/src/editor/mod.rs b/crates/core/src/editor/mod.rs
+index 024c91107cc6085be4bfb141cf4fb32415b495b9..2e75d0fb8a8b4e57c275d95dd33f789bc71ce530 100644
+--- a/crates/core/src/editor/mod.rs
++++ b/crates/core/src/editor/mod.rs
+@@ -9,5 +9,6 @@ pub(crate) mod fuzz_tests;
+ pub mod json;
+ pub mod table_ops;
+ pub mod vim;
++mod web_link;
+ mod web_video;
+ mod x_post;
+diff --git a/crates/core/src/editor/web_link.rs b/crates/core/src/editor/web_link.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1210527cbdc427ecbac43df5820160ec72528a4f
+--- /dev/null
++++ b/crates/core/src/editor/web_link.rs
+@@ -0,0 +1,174 @@
++//! A web page's link, its 提及 and its 书签 (`crate::web_link`), one made another.
++use super::core::{Core, EditKind, Pos, Selection, TITLE};
++use crate::model::*;
++use crate::web_link::{self, Page};
++use std::ops::Range;
++
++impl Core {
++    /// The words of block `id` that link to `url`: those at byte `at` or the nearest after the others.
++    fn words_linked(&self, id: BlockId, at: usize, url: &str) -> Option<Range<usize>> {
++        if id == TITLE || self.is_code(id) { return None }
++        let mut all: Vec<Range<usize>> = vec![];
++        for (r, _) in self.text_of(id)?.spans().filter(|(_, m)| m.inline.is_none() && m.link.as_deref() == Some(url)) {
++            match all.last_mut() { Some(l) if l.end == r.start => l.end = r.end, _ => all.push(r) }
++        }
++        all.into_iter().min_by_key(|r| if r.contains(&at) { 0 } else { r.start.abs_diff(at) + 1 })
++    }
++
++    /// `with` in place of `range` of block `id`, in the marks those words had; a caret past them stays by its letters.
++    fn put_words(&mut self, id: BlockId, range: Range<usize>, with: &RichText) -> Option<()> {
++        let was = self.text_of(id)?.spans().find(|(r, _)| r.start <= range.start && range.start < r.end).map(|(_, m)| m.clone())?;
++        let mut ins = RichText::default();
++        for (r, m) in with.spans() { ins.push(&with.text[r], Marks { inline: m.inline.clone(), link: m.link.clone(), ..was.clone() }) }
++        self.checkpoint(EditKind::Other);
++        self.break_coalescing();
++        let (start, end, new) = (range.start, range.end, range.start + ins.len());
++        self.text_mut(id)?.replace(range, &ins);
++        let moved = |p: &mut Pos| if p.block == id && p.offset > start { p.offset = if p.offset >= end { p.offset - end + new } else { new } };
++        moved(&mut self.sel.anchor);
++        moved(&mut self.sel.head);
++        self.extra.retain(|s| s.head.block != id && s.anchor.block != id);
++        Some(())
++    }
++
++    /// The link to `p` in block `id` (the one at byte `at`, should there be more) as its 提及, or its title as the
++    /// link's words in a Markdown note. It may come long after it was asked for: nothing once the link is gone.
++    pub fn link_to_mention(&mut self, id: BlockId, at: usize, p: &Page, markdown: bool) -> bool {
++        let Some(range) = self.words_linked(id, at, &p.url) else { return false };
++        self.put_words(id, range, &web_link::words(p, markdown)).is_some()
++    }
++
++    /// The page the object at `p` mentions.
++    pub fn web_mention_at(&self, p: Pos) -> Option<Page> { self.object_at(p).and_then(web_link::mentioned) }
++
++    /// The mention at `p` as the plain link; its page.
++    pub fn mention_to_link(&mut self, p: Pos) -> Option<Page> {
++        let page = self.web_mention_at(p)?;
++        self.put_words(p.block, p.offset..p.offset + EQUATION.len(), &web_link::address(&page.url))?;
++        Some(page)
++    }
++
++    /// The link to `p` in block `id` as its 书签: in place of a paragraph that holds nothing else, else under it.
++    pub fn link_to_bookmark(&mut self, id: BlockId, p: &Page) -> Option<BlockId> {
++        if self.cell_of(id).is_some() { return None }
++        self.link_to_post(id, &p.url, web_link::bookmark(p))
++    }
++
++    /// 书签 `id` as the plain link, or as the page's 提及; the caret after it.
++    pub fn bookmark_to_words(&mut self, id: BlockId, mention: bool) -> bool {
++        let Some(p) = self.kind_of(id).and_then(web_link::bookmarked) else { return false };
++        self.checkpoint(EditKind::Other);
++        self.break_coalescing();
++        let t = if mention { web_link::words(&p, false) } else { web_link::address(&p.url) };
++        let end = t.len();
++        if let Some(b) = self.block_mut(id) { (b.kind, b.text) = (BlockKind::Text, t); }
++        (self.block_sel, self.cell_sel) = (None, None);
++        self.sel = Selection::caret(Pos::new(id, end));
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const URL: &str = "https://example.com/a";
++
++    fn page() -> Page { Page { url: URL.into(), title: "标题".into(), description: "说明".into(), icon: "data:image/png;base64,AA==".into(), image: "/x.png".into() } }
++    fn core(xml: &str) -> Core { Core::new(crate::docxml::parse(&format!("<title>T</title>{xml}")).unwrap()) }
++
++    #[test]
++    fn a_link_among_words_becomes_a_mention_and_goes_back() {
++        let mut c = core(&format!("<p>看<b><a href=\"{URL}\">{URL}</a></b>，再看<a href=\"{URL}\">这个</a>吧</p>"));
++        let (id, was) = (c.doc.blocks[0].id, c.doc.clone());
++        let end = c.text_of(id).unwrap().len();
++        c.sel = Selection::caret(Pos::new(id, end - 3));
++        // the second of the two, by where it was
++        assert!(c.link_to_mention(id, end - 9, &page(), false));
++        assert_eq!(c.text_of(id).unwrap().text, format!("看{URL}，再看\u{fffc}吧"));
++        assert_eq!(c.sel.head.offset, c.text_of(id).unwrap().len() - 3, "before 吧 still");
++        assert!(c.link_to_mention(id, 0, &page(), false));
++        let t = c.text_of(id).unwrap().clone();
++        assert_eq!(t.text, "看\u{fffc}，再看\u{fffc}吧");
++        assert!(t.runs[1].marks.bold && t.runs[1].marks.link.is_none());
++        assert_eq!(c.web_mention_at(Pos::new(id, 3)), Some(Page { description: String::new(), image: String::new(), ..page() }));
++        assert!(!c.link_to_mention(id, 0, &page(), false), "no link left");
++        assert!(c.mention_to_link(Pos::new(id, 3)).is_some());
++        assert_eq!(c.text_of(id).unwrap().text, format!("看{URL}，再看\u{fffc}吧"));
++        assert!(c.text_of(id).unwrap().runs[1].marks.bold);
++        assert!(c.mention_to_link(Pos::new(id, 0)).is_none());
++        for _ in 0..3 { c.undo(); }
++        assert_eq!(c.doc, was);
++    }
++
++    /// A Markdown note keeps what Markdown has: the title, linked.
++    #[test]
++    fn markdown_gets_the_title_as_the_links_words() {
++        let mut c = core(&format!("<p><a href=\"{URL}\">{URL}</a></p>"));
++        let id = c.doc.blocks[0].id;
++        assert!(c.link_to_mention(id, 0, &page(), true));
++        let t = c.text_of(id).unwrap();
++        assert_eq!((t.text.as_str(), t.runs.len(), t.runs[0].marks.link.as_deref()), ("标题", 1, Some(URL)));
++    }
++
++    #[test]
++    fn a_bookmark_takes_its_line_and_gives_it_back() {
++        let mut c = core(&format!("<p><a href=\"{URL}\">{URL}</a></p><p>看<a href=\"{URL}\">这个</a></p>"));
++        let (id, second) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
++        assert_eq!(c.link_to_bookmark(id, &page()), Some(id));
++        assert_eq!(c.kind_of(id).and_then(web_link::bookmarked), Some(page()));
++        // one among words keeps them, the card under them
++        let card = c.link_to_bookmark(second, &page()).unwrap();
++        assert!(card != second && c.doc.blocks[2].id == card && c.text_of(second).unwrap().text == "看这个");
++        assert!(c.bookmark_to_words(card, true));
++        assert_eq!(c.web_mention_at(Pos::new(card, 0)).unwrap().title, "标题");
++        assert!(c.bookmark_to_words(id, false) && !c.bookmark_to_words(id, false));
++        assert_eq!(c.doc.blocks[0].text, web_link::address(URL));
++        assert_eq!(c.sel, Selection::caret(Pos::new(id, URL.len())));
++        let mut c = core("<table><tr><td><p>x</p></td></tr></table>");
++        let cell = c.units()[1].id;
++        assert_eq!(c.link_to_bookmark(cell, &page()), None);
++    }
++
++    /// A mention becomes its card in one step; among words both stay.
++    #[test]
++    fn a_mention_becomes_a_bookmark() {
++        let m = web_link::mention(&page()).xml;
++        let mut c = core(&format!("<p>{m}</p><p>看{m}</p>"));
++        let was = c.doc.clone();
++        let (id, second) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
++        assert!(c.has_link(id, URL) && !c.has_link(id, "https://example.com/"));
++        assert_eq!(c.link_to_bookmark(id, &page()), Some(id));
++        c.undo();
++        assert_eq!(c.doc, was);
++        let card = c.link_to_bookmark(second, &page()).unwrap();
++        assert!(card != second && c.web_mention_at(Pos::new(second, 3)).is_some());
++    }
++
++    /// A comment on the link keeps its words: the card goes under them.
++    #[test]
++    fn a_comment_on_the_link_stays() {
++        let mut c = core(&format!("<p><a href=\"{URL}\">{URL}</a></p>"));
++        let id = c.doc.blocks[0].id;
++        c.text_mut(id).unwrap().update_marks(0..URL.len(), |m| m.comments = vec!["c1".into()]);
++        let card = c.link_to_bookmark(id, &page()).unwrap();
++        assert!(card != id && crate::comments::ids_on(&c.doc.blocks[0]) == ["c1"]);
++        assert!(c.link_to_mention(id, 0, &page(), false));
++        assert_eq!(crate::comments::ids_on(&c.doc.blocks[0]), ["c1"]);
++    }
++
++    /// Copied as text and searched by what they show.
++    #[test]
++    fn both_forms_in_plain_text() {
++        let p = Page { title: "A & <b>".into(), ..page() };
++        let mut c = core(&format!("<p>看{}吧</p><p>x</p><p>后</p>", web_link::mention(&p).xml));
++        c.doc.blocks[1] = web_link::bookmark(&p);
++        assert_eq!(c.doc.plain_text(), format!("看A & <b>吧\nA & <b>\n{URL}\n后"));
++        let (first, last) = (c.doc.blocks[0].id, c.doc.blocks[2].id);
++        c.sel = Selection { anchor: Pos::new(first, 0), head: Pos::new(last, 3) };
++        assert_eq!(c.copied().unwrap().0, format!("看A & <b>吧\nA & <b>\n{URL}\n后"));
++        // named by its address: once
++        c.doc.blocks[1] = web_link::bookmark(&Page { url: URL.into(), ..Default::default() });
++        assert_eq!(c.doc.blocks[1].kind.bookmark_words().as_deref(), Some(URL));
++        assert_eq!(web_link::bookmarked(&c.doc.blocks[1].kind).unwrap().title, "");
++    }
++}
+diff --git a/crates/core/src/editor/x_post.rs b/crates/core/src/editor/x_post.rs
+index f22c02fcc7c6b2ea6948d89dd5700e4dd0b293b3..a262e54c17fa7ab3f63494debcbdb7f0e95e5ee2 100644
+--- a/crates/core/src/editor/x_post.rs
++++ b/crates/core/src/editor/x_post.rs
+@@ -2,16 +2,21 @@
+ use super::core::{Core, EditKind, Pos, Selection, TITLE, siblings_at};
+ use crate::model::*;
+ 
++fn leads_to(m: &Marks, url: &str) -> bool {
++    match &m.inline { None => m.link.as_deref() == Some(url), Some(i) => crate::web_link::mentioned(i).is_some_and(|p| p.url == url) }
++}
++
+ impl Core {
+-    /// Whether the link `url` is still in block `id`.
+-    pub fn has_link(&self, id: BlockId, url: &str) -> bool { id != TITLE && self.block(id).is_some_and(|b| b.text.spans().any(|(_, m)| m.link.as_deref() == Some(url))) }
++    /// Whether block `id` still has the web address `url`: as a link, or as its page's 提及.
++    pub fn has_link(&self, id: BlockId, url: &str) -> bool { id != TITLE && self.block(id).is_some_and(|b| b.text.spans().any(|(_, m)| leads_to(m, url))) }
+ 
+-    /// `card` in place of paragraph `id` when that holds only the link `url`, else after the block. It may come long
++    /// `card` in place of paragraph `id` when that holds only the link `url`, and no comment, which a card couldn't
++    /// keep on its words; else after the block. It may come long
+     /// after it was asked for: nothing once the link is gone, and a caret that has moved on stays where it is.
+     pub fn link_to_post(&mut self, id: BlockId, url: &str, card: Block) -> Option<BlockId> {
+         if !self.has_link(id, url) { return None }
+         let b = self.block(id)?;
+-        let alone = matches!(b.kind, BlockKind::Text) && b.children.is_empty() && b.text.spans().all(|(_, m)| m.inline.is_none() && m.link.as_deref() == Some(url));
++        let alone = matches!(b.kind, BlockKind::Text) && b.children.is_empty() && b.text.spans().all(|(_, m)| leads_to(m, url)) && crate::comments::ids_on(b).is_empty();
+         self.checkpoint(EditKind::Other);
+         self.break_coalescing();
+         if !alone {
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 7d03dfb793ef4a326bdbbbdfe720a727de946b3e..6de14810fa9b1caa2127b2d790911debd827636e 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -92,6 +92,7 @@ pub mod library_paths;
+ pub mod vfs;
+ pub mod api;
+ pub mod writers;
++pub mod web_link;
+ pub mod web_video;
+ pub mod whiteboard;
+ pub mod x_post;
+diff --git a/crates/core/src/markdown.rs b/crates/core/src/markdown.rs
+index 287e84e350f7c62f6b501708d8c004c36aaea8d1..f6edaa76d94fa3d0442f031f675a93e1bd2758f4 100644
+--- a/crates/core/src/markdown.rs
++++ b/crates/core/src/markdown.rs
+@@ -2630,7 +2630,7 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
+                     // An 打开超链接 button exports as a link.
+                     let (text, link) = crate::docxml::raw_summary(&obj.xml);
+                     // (its words written as a link's, not as words with brackets in them)
+-                    button = link.filter(|l| matches!(obj.kind, InlineKind::Button(_)) && crate::paste::link_ok(l));
++                    button = link.filter(|l| obj.is_link() && crate::paste::link_ok(l));
+                     t.text[r].chars().map(|_| text.clone()).collect()
+                 }
+                 None => t.text[r].to_string(),
+diff --git a/crates/core/src/model.rs b/crates/core/src/model.rs
+index 09577c5845a49461357f0be268f92fcc017b371a..c2659c55d0bb2de3cd36630e6f13262209f137ab 100644
+--- a/crates/core/src/model.rs
++++ b/crates/core/src/model.rs
+@@ -130,6 +130,19 @@ impl Inline {
+         }
+     }
+ 
++    /// What plain text has for it, if anything: an equation's LaTeX source, a web page's title.
++    fn in_words(&self) -> Option<std::borrow::Cow<'_, str>> {
++        if let InlineKind::Other { tag } = &self.kind && tag == "a" {
++            let mut out = String::new();
++            for part in self.xml.split('<').skip(1) { out.push_str(part.split_once('>').map_or("", |(_, t)| t)) }
++            return Some(unescaped(&out).into())
++        }
++        self.equation().map(Into::into)
++    }
++
++    /// A click on it opens an address, which an export links its words to: a 按钮, a web page's 提及.
++    pub fn is_link(&self) -> bool { matches!(&self.kind, InlineKind::Button(_)) || matches!(&self.kind, InlineKind::Other { tag } if tag == "a") }
++
+     pub fn footnote(&self) -> Option<&str> {
+         match &self.kind {
+             InlineKind::Footnote(id) => Some(id),
+@@ -221,6 +234,25 @@ pub struct Run {
+     pub marks: Marks,
+ }
+ 
++/// Attribute `name` of an element kept as it came (`BlockKind::Raw`, `Inline::xml`), which `docxml` wrote.
++pub fn kept_attr(xml: &str, name: &str) -> Option<String> {
++    let tag = &xml[..xml.find('>')?];
++    let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
++    let v = &tag[at..at + tag[at..].find('"')?];
++    Some(unescaped(v))
++}
++
++/// A web address as it is shown: no scheme, no `www.`, no slash at the end.
++pub fn short_address(url: &str) -> &str {
++    let s = url.split_once("://").map_or(url, |(_, r)| r);
++    let s = s.strip_prefix("www.").unwrap_or(s);
++    s.strip_suffix('/').unwrap_or(s)
++}
++
++fn unescaped(v: &str) -> String {
++    if v.contains('&') { v.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#10;", "\n").replace("&amp;", "&") } else { v.to_string() }
++}
++
+ /// The object replacement character standing for an inline object (an
+ /// equation, a file, a link to a page …) in a line's text; `Marks::inline` says which.
+ pub const EQUATION: &str = "\u{fffc}";
+@@ -238,18 +270,18 @@ pub struct RichText {
+ pub(crate) static MARKDOWN_EMBED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[\[[^\[\]\r\n]+\]\]|!\[[^\[\]\r\n]*\]\((?:<[^<>\r\n]*>[^()\r\n]*|[^()\r\n]+)\)|\[\^[^\[\]\^\\\s]+\]").unwrap());
+ 
+ impl RichText {
+-    /// The text with equations replaced by their LaTeX source and other inline
+-    /// objects dropped.
++    /// The text with equations replaced by their LaTeX source, a web page's
++    /// 提及 by its title, and other inline objects dropped.
+     pub fn plain_text(&self) -> String {
+         if !self.text.contains('\u{fffc}') {
+             return self.text.clone();
+         }
+         let mut out = String::with_capacity(self.text.len());
+         for (r, m) in self.spans() {
+-            match m.inline.as_ref().and_then(Inline::equation) {
++            match m.inline.as_ref().and_then(Inline::in_words) {
+                 Some(src) => {
+                     for _ in self.text[r].chars() {
+-                        out.push_str(src);
++                        out.push_str(&src);
+                     }
+                 }
+                 None => out.push_str(&self.text[r].replace('\u{fffc}', "")),
+@@ -975,6 +1007,19 @@ impl BlockKind {
+         )
+     }
+ 
++    /// The picture of a 书签 (`crate::web_link`): a file, as an image's `src`.
++    pub fn bookmark_image(&self) -> Option<String> {
++        match self { BlockKind::Raw { tag, xml } if tag == "bookmark" => kept_attr(xml, "image"), _ => None }
++    }
++
++    /// A 书签 in plain text: its title, and its address on a line of its own.
++    pub fn bookmark_words(&self) -> Option<String> {
++        let BlockKind::Raw { tag, xml } = self else { return None };
++        if tag != "bookmark" { return None }
++        let url = kept_attr(xml, "href")?;
++        Some(match kept_attr(xml, "title").filter(|t| !t.is_empty() && t != short_address(&url)) { Some(t) => format!("{t}\n{url}"), None => url })
++    }
++
+     /// Text blocks that take indented children (Tab, drop as first child).
+     pub fn nests(&self) -> bool {
+         matches!(self, BlockKind::Text | BlockKind::Heading { .. } | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. })
+@@ -1326,6 +1371,10 @@ impl Document {
+                     out.push_str(&b.text.plain_text());
+                 }
+                 walk(&b.children, out);
++                if let Some(t) = b.kind.bookmark_words() {
++                    if !out.is_empty() { out.push('\n'); }
++                    out.push_str(&t);
++                }
+                 if let BlockKind::Board(bd) = &b.kind {
+                     let t = bd.plain_text();
+                     if !t.is_empty() {
+@@ -1433,6 +1482,10 @@ impl Document {
+                 match &mut b.kind {
+                     BlockKind::Image { src, .. } => if let Some(new) = f(src) { *src = new },
+                     BlockKind::File(file) if file.src_kind == "path" => if let Some(new) = f(&file.src) { file.src = new },
++                    BlockKind::Raw { tag, xml } if tag == "bookmark" => if let Some(src) = kept_attr(xml, "image") && let Some(new) = f(&src) {
++                        let attr = |s: &str| format!(" image=\"{}\"", s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;"));
++                        *xml = xml.replacen(&attr(&src), &attr(&new), 1);
++                    },
+                     BlockKind::Table(t) => for cell in t.rows.iter_mut().flatten() { walk(&mut cell.blocks, f) },
+                     _ => {}
+                 }
+@@ -1459,7 +1512,7 @@ impl Document {
+             match &b.kind {
+                 BlockKind::Image { src, .. } => out.push(src.clone()),
+                 BlockKind::File(f) if f.src_kind == "path" => out.push(f.src.clone()),
+-                _ => {}
++                k => out.extend(k.bookmark_image()),
+             }
+             for r in &b.text.runs {
+                 if let Some(f) = r.marks.inline.as_ref().and_then(Inline::file)
+diff --git a/crates/core/src/remote/feishu/lens.rs b/crates/core/src/remote/feishu/lens.rs
+index be6915c3f0b4f3710d829393908938b1674f5dde..692d0155122d2bae672c833697c7344f1b1fd8ec 100644
+--- a/crates/core/src/remote/feishu/lens.rs
++++ b/crates/core/src/remote/feishu/lens.rs
+@@ -340,6 +340,7 @@ impl Cx<'_> {
+                 return;
+             }
+             BlockKind::SubPageList | BlockKind::Divider | BlockKind::File(_) => b.align = if matches!(b.kind, BlockKind::File(_)) { b.align } else { Align::Left },
++            BlockKind::Raw { tag, xml } if tag == "bookmark" => *xml = crate::web_link::plain(xml),
+             BlockKind::Raw { .. } | BlockKind::Embed { .. } => {}
+         }
+         self.place(b, ctx, out)
+@@ -390,6 +391,7 @@ impl Cx<'_> {
+                         self.lose(Loss::Objects);
+                         out.push(&docxml::raw_summary(&obj.xml).0, m.clone())
+                     }
++                    InlineKind::Other { tag } if tag == "a" => out.push("\u{fffc}", Marks { inline: Some(Inline { kind: obj.kind.clone(), xml: crate::web_link::plain(&obj.xml) }), ..m.clone() }),
+                     _ => out.push("\u{fffc}", Marks { inline: Some(obj.clone()), ..m.clone() }),
+                 }
+             }
+diff --git a/crates/core/src/remote/ureq_http.rs b/crates/core/src/remote/ureq_http.rs
+index 418b8a21a08238db2eb3dc8e2af9dfdb7a7a2dec..d788a6047b8ea58d2835f76f32703915f0a29618 100644
+--- a/crates/core/src/remote/ureq_http.rs
++++ b/crates/core/src/remote/ureq_http.rs
+@@ -13,22 +13,30 @@ use std::time::Duration;
+ /// request, so a proxy found (or set, or started) after this was made is used. One agent
+ /// per way to connect, each keeping its connections; the way that last worked is tried first.
+ #[derive(Clone)]
+-pub struct UreqHttp { fixed: Option<Route>, local: bool, agents: Arc<Mutex<HashMap<Option<String>, ureq::Agent>>>, good: Arc<Mutex<Option<Option<String>>>> }
++pub struct UreqHttp { fixed: Option<Route>, local: bool, /** `pages`. */ pages: bool, agents: Arc<Mutex<HashMap<Option<String>, ureq::Agent>>>, good: Arc<Mutex<Option<Option<String>>>> }
+ 
+ /// The largest body read back: one object or batch is at most 32 MB, the panel's web build (`quiet`'s
+ /// panel/web.rs) about 35.
+ const MAX_BODY: u64 = 64 * 1024 * 1024;
+ 
++/// When a request is given up, and how much of the answer is read at most.
++#[derive(Clone, Copy)]
++struct Until { at: web_time::Instant, most: u64 }
++
+ impl UreqHttp {
+     /// `proxy`: that proxy alone (`http://host:port`, `socks5h://…`); None follows the
+     /// environment, Settings › Sync and the system ([`proxy::route`]).
+     pub fn new(proxy: Option<&str>) -> Self {
+         let fixed = proxy.map(|p| Route { proxies: vec![proxy::url_of(p)], direct: false, bypass: String::new(), from: Source::Setting });
+-        UreqHttp { fixed, local: false, agents: Arc::default(), good: Arc::default() }
++        UreqHttp { fixed, local: false, pages: false, agents: Arc::default(), good: Arc::default() }
+     }
+ 
+     /// Plain `http://` allowed too, no proxy: a local `wrangler dev`.
+-    pub fn local() -> Self { UreqHttp { fixed: Some(Route::direct()), local: true, agents: Arc::default(), good: Arc::default() } }
++    pub fn local() -> Self { UreqHttp { fixed: Some(Route::direct()), local: true, pages: false, agents: Arc::default(), good: Arc::default() } }
++
++    /// For web pages: `http://` allowed too, and one that sends on is answered as it is (3xx), its `Location` the
++    /// caller's to follow or not. `direct`: without the proxy, for what is on this computer or its network.
++    pub fn pages(direct: bool) -> Self { UreqHttp { fixed: direct.then(Route::direct), local: false, pages: true, agents: Arc::default(), good: Arc::default() } }
+ 
+     /// The way the last request that went through used: a proxy's URL, or None directly (`quiet sync check`).
+     pub fn way(&self) -> Option<Option<String>> { self.good.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+@@ -42,7 +50,8 @@ impl UreqHttp {
+         } else {
+             ureq::Agent::config_builder()
+                 .http_status_as_error(false)
+-                .https_only(true)
++                .https_only(!self.pages)
++                .max_redirects(if self.pages { 0 } else { 10 })
+                 .proxy(proxy)
+                 // Through a local proxy that isn't there, refused at once; straight to a blocked host, this long.
+                 .timeout_connect(Some(Duration::from_secs(15)))
+@@ -63,7 +72,7 @@ impl UreqHttp {
+ 
+     /// Each way of `route` in turn (the one that last worked first) while the connection
+     /// can't be made; what each said, when none could, in the error.
+-    fn via(&self, route: &Route, req: &Request, sent: &dyn Fn(u64), got: &dyn Fn(u64), stop: Option<&AtomicBool>, deadline: Option<web_time::Instant>) -> std::result::Result<Response, (Error, bool)> {
++    fn via(&self, route: &Route, req: &Request, sent: &dyn Fn(u64), got: &dyn Fn(u64), stop: Option<&AtomicBool>, deadline: Option<Until>) -> std::result::Result<Response, (Error, bool)> {
+         let mut ways = route.ways();
+         if let Some(g) = self.good.lock().unwrap_or_else(|e| e.into_inner()).clone() && let Some(i) = ways.iter().position(|w| *w == g) { let w = ways.remove(i); ways.insert(0, w) }
+         let (n, mut said) = (ways.len(), vec![]);
+@@ -129,10 +138,15 @@ impl UreqHttp {
+ 
+     /// A web picture shares one deadline across the proxy routes, retries and redirects.
+     pub fn get_before(&self, url: &str, headers: Vec<(String, String)>, deadline: web_time::Instant) -> Result<Response> {
+-        self.send_maybe(Request { method: "GET".into(), url: url.into(), headers, body: None }, &|_| {}, &|_| {}, None, Some(deadline))
++        self.send_maybe(Request { method: "GET".into(), url: url.into(), headers, body: None }, &|_| {}, &|_| {}, None, Some(Until { at: deadline, most: MAX_BODY }))
++    }
++
++    /// The first `most` bytes of what is at `url`.
++    pub fn get_start(&self, url: &str, headers: Vec<(String, String)>, deadline: web_time::Instant, most: u64) -> Result<Response> {
++        self.send_maybe(Request { method: "GET".into(), url: url.into(), headers, body: None }, &|_| {}, &|_| {}, None, Some(Until { at: deadline, most }))
+     }
+ 
+-    fn send_maybe(&self, req: Request, sent: &dyn Fn(u64), got: &dyn Fn(u64), stop: Option<&AtomicBool>, deadline: Option<web_time::Instant>) -> Result<Response> {
++    fn send_maybe(&self, req: Request, sent: &dyn Fn(u64), got: &dyn Fn(u64), stop: Option<&AtomicBool>, deadline: Option<Until>) -> Result<Response> {
+         let (method, path) = (req.method.clone(), req.url.split_once("://").and_then(|(_, r)| r.find('/').map(|i| r[i..].to_string())).unwrap_or_default());
+         let host = req.url.split_once("://").map_or("", |(_, r)| r.split(['/', '?']).next().unwrap_or(r)).to_string();
+         let t = web_time::Instant::now();
+@@ -152,7 +166,7 @@ impl UreqHttp {
+ 
+ /// One request on `agent`; an error says whether it came before anything was sent (the
+ /// connection, through the proxy or straight, couldn't be made), when another way may be tried.
+-fn once(agent: &ureq::Agent, req: Request, counted: &dyn Fn(u64), got: &dyn Fn(u64), stop: Option<&AtomicBool>, deadline: Option<web_time::Instant>) -> std::result::Result<Response, (Error, bool)> {
++fn once(agent: &ureq::Agent, req: Request, counted: &dyn Fn(u64), got: &dyn Fn(u64), stop: Option<&AtomicBool>, deadline: Option<Until>) -> std::result::Result<Response, (Error, bool)> {
+     let halt = || stop.is_some_and(|s| s.load(Ordering::SeqCst));
+     if halt() { return Err((Error::Offline(PAUSED.into()), false)) }
+     let mut b = ureq::http::Request::builder().method(req.method.as_str()).uri(&req.url);
+@@ -167,7 +181,7 @@ fn once(agent: &ureq::Agent, req: Request, counted: &dyn Fn(u64), got: &dyn Fn(u
+         None => {
+             let mut request = b.body(()).map_err(|e| (Error::Other(e.to_string()), false))?;
+             if let Some(until) = deadline {
+-                let left = until.saturating_duration_since(web_time::Instant::now());
++                let left = until.at.saturating_duration_since(web_time::Instant::now());
+                 if left.is_zero() { return Err((Error::Offline("download timed out".into()), false)) }
+                 request = agent.configure_request(request).timeout_global(Some(left)).build();
+             }
+@@ -177,6 +191,7 @@ fn once(agent: &ureq::Agent, req: Request, counted: &dyn Fn(u64), got: &dyn Fn(u
+     let mut r = sent.map_err(|e| if halt() { (Error::Offline(PAUSED.into()), false) } else { let c = connecting(&e); (offline(e), c) })?;
+     let status = r.status().as_u16();
+     let headers = r.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
++    let most = deadline.map_or(MAX_BODY, |d| d.most);
+     // Read a piece at a time, to stop between pieces once paused.
+     let mut body = vec![];
+     let mut from = r.body_mut().with_config().limit(MAX_BODY).reader();
+@@ -185,7 +200,7 @@ fn once(agent: &ureq::Agent, req: Request, counted: &dyn Fn(u64), got: &dyn Fn(u
+         if halt() { return Err((Error::Offline(PAUSED.into()), false)) }
+         match std::io::Read::read(&mut from, &mut buf) {
+             Ok(0) => break,
+-            Ok(n) => { body.extend_from_slice(&buf[..n]); got(body.len() as u64) }
++            Ok(n) => { body.extend_from_slice(&buf[..n]); got(body.len() as u64); if body.len() as u64 >= most && most < MAX_BODY { break } }
+             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+             Err(e) => return Err((Error::Offline(e.to_string()), false)),
+         }
+@@ -234,7 +249,7 @@ mod tests {
+         let free = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+         let (a, b) = (free(), free());
+         let route = Route { proxies: vec![format!("http://127.0.0.1:{a}"), format!("socks5h://127.0.0.1:{b}")], direct: false, bypass: String::new(), from: Source::Pac };
+-        let http = UreqHttp { fixed: Some(route), local: false, agents: Arc::default(), good: Arc::default() };
++        let http = UreqHttp { fixed: Some(route), local: false, pages: false, agents: Arc::default(), good: Arc::default() };
+         let r = http.send(Request { method: "GET".into(), url: "https://oauth2.googleapis.com/token".into(), headers: vec![], body: None });
+         let Err(Error::Offline(m)) = r else { panic!("{r:?}") };
+         assert!(m.starts_with(&format!("oauth2.googleapis.com: http://127.0.0.1:{a}: ")) && m.contains(&format!("; socks5h://127.0.0.1:{b}: ")), "{m}");
+diff --git a/crates/core/src/store.rs b/crates/core/src/store.rs
+index 4a1c0c58125348cc451f3c5ca50b367b89a9c672..b904a3dfbcc635ecbe3b61afcf65d3f5c1f90024 100644
+--- a/crates/core/src/store.rs
++++ b/crates/core/src/store.rs
+@@ -603,7 +603,8 @@ fn file_links(doc: &Document) -> Vec<String> {
+ /// A path from a file's folder as a link is written (`layout::link_path` reads it back).
+ fn as_href(path: &str) -> String { path.replace('%', "%25").replace('#', "%23").replace('?', "%3F") }
+ 
+-fn parsed_cache_version() -> String { format!("list-{PARSED_CACHE}") }
++/// (with a name of its own for what `plain_text` has of a web page's 提及 and 书签 since web_link.rs)
++fn parsed_cache_version() -> String { format!("list-{PARSED_CACHE}-web-link") }
+ 
+ /// Beside the other things this computer keeps about `root` (named by `key`), in the cache folder.
+ fn parsed_cache_path(root: &Path, key: &str) -> PathBuf {
+@@ -7949,7 +7950,9 @@ mod tests {
+         let lib = Lib::new("listcache-digest");
+         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+         crate::vfs::create_dir_all(lib.0.join("vault/Folder")).unwrap();
+-        crate::vfs::copy(fixtures.join("all-blocks.xml"), lib.0.join("all-blocks.xml")).unwrap();
++        // (without its 书签, whose words `parsed_cache_version` answers for)
++        let all = crate::vfs::read_to_string(fixtures.join("all-blocks.xml")).unwrap();
++        crate::vfs::write(lib.0.join("all-blocks.xml"), all.lines().filter(|l| !l.starts_with("<bookmark ")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+         let vault = fixtures.join("compat/obsidian/vault");
+         for name in ["Tables.md", "HTML and links.md", "Callouts.md", "Welcome.md", "Tasks.md", "Code and math.md", "Setext.md", "Folder/Bom note.md", "Folder/Nested note.md"] {
+             // As committed, whatever line ends a Windows checkout gave them.
+diff --git a/crates/core/src/web_link.rs b/crates/core/src/web_link.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5e0cf9441929794fa672f973fd56440e21bb844
+--- /dev/null
++++ b/crates/core/src/web_link.rs
+@@ -0,0 +1,286 @@
++//! A web page's link kept as more than its address. 提及: the site's icon and the page's title among the words, in
++//! the `<a type="url-preview" href="…">title</a>` Feishu writes for the same. 书签: a card of its own, in the
++//! `<bookmark href title/>` the format had, with what the page says of itself, its icon (small, in the document) and
++//! its picture (a file beside the note). A build without this keeps both as they are. Here are the two forms and
++//! what is read off a page; `editor/web_link.rs` turns one form into another.
++
++use crate::docxml::{esc_attr, raw_summary};
++use crate::model::{Block, BlockKind, EQUATION, Inline, InlineKind, Marks, RichText, kept_attr};
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Page {
++    pub url: String,
++    pub title: String,
++    pub description: String,
++    /// The site's icon: a small PNG as a `data:` address, or nothing.
++    pub icon: String,
++    /// The page's picture: a file, as an image block names one, or nothing.
++    pub image: String,
++}
++
++/// The address in what was pasted, when a web page's is all there is: nothing a bare address in a line ends at
++/// (`paste::bare_url`: a letter outside ASCII, a quote, the full stop after it), but a `)` of its own is fine.
++pub fn pasted(text: &str) -> Option<String> {
++    let s = text.trim();
++    let ends = s.ends_with(|c: char| ".,;:!?]}*~".contains(c)) || s.ends_with(')') && s.matches(')').count() > s.matches('(').count();
++    (!ends && s.chars().all(|c| c.is_ascii_graphic() && !"<>\"'`\\".contains(c)) && host(s).is_some()).then(|| s.to_string())
++}
++
++/// The site of a web address, without `www.`; None for any other.
++pub fn host(url: &str) -> Option<&str> {
++    let (scheme, rest) = url.split_once("://")?;
++    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") { return None }
++    let h = rest.split(['/', '?', '#', '\\']).next()?;
++    let h = h.rsplit('@').next()?;
++    Some(h.strip_prefix("www.").unwrap_or(h)).filter(|h| h.contains(char::is_alphanumeric))
++}
++
++pub use crate::model::short_address as short;
++
++impl Page {
++    /// Its title, or its address while nothing else names it.
++    pub fn name(&self) -> &str { if self.title.is_empty() { short(&self.url) } else { &self.title } }
++}
++
++/// 提及 of `p`.
++pub fn mention(p: &Page) -> Inline {
++    let icon = if p.icon.is_empty() { String::new() } else { format!(" icon=\"{}\"", esc_attr(&p.icon)) };
++    Inline { kind: InlineKind::Other { tag: "a".into() }, xml: format!("<a type=\"url-preview\" href=\"{}\"{icon}>{}</a>", esc_attr(&p.url), esc_attr(p.name()).replace("&quot;", "\"")) }
++}
++
++/// The page an inline object mentions; None for every other object.
++pub fn mentioned(i: &Inline) -> Option<Page> {
++    if !matches!(&i.kind, InlineKind::Other { tag } if tag == "a") { return None }
++    let (title, url) = raw_summary(&i.xml);
++    Some(Page { url: url.filter(|u| host(u).is_some())?, title: title.replace('\n', " "), icon: kept_attr(&i.xml, "icon").unwrap_or_default(), ..Default::default() })
++}
++
++/// What stands in a line for `p`: its 提及, or in a Markdown note, which has no such thing, its title as a link.
++pub fn words(p: &Page, markdown: bool) -> RichText {
++    let mut t = RichText::default();
++    if markdown { t.push(p.name(), Marks { link: Some(p.url.clone()), ..Default::default() }) }
++    else { t.push(EQUATION, Marks { inline: Some(mention(p)), ..Default::default() }) }
++    t
++}
++
++/// The plain link to `url`.
++pub fn address(url: &str) -> RichText {
++    let mut t = RichText::default();
++    t.push(url, Marks { link: Some(url.into()), ..Default::default() });
++    t
++}
++
++/// 书签 of `p`.
++pub fn bookmark(p: &Page) -> Block {
++    let mut xml = format!("<bookmark href=\"{}\" title=\"{}\"", esc_attr(&p.url), esc_attr(p.name()));
++    for (k, v) in [("description", &p.description), ("icon", &p.icon), ("image", &p.image)] {
++        if !v.is_empty() { xml.push_str(&format!(" {k}=\"{}\"", esc_attr(v))) }
++    }
++    xml.push_str("/>");
++    Block::new(BlockKind::Raw { tag: "bookmark".into(), xml }, RichText::default())
++}
++
++/// The page a block is the 书签 of; None for every other block.
++pub fn bookmarked(kind: &BlockKind) -> Option<Page> {
++    let BlockKind::Raw { tag, xml } = kind else { return None };
++    if tag != "bookmark" { return None }
++    let at = |k: &str| kept_attr(xml, k).unwrap_or_default();
++    let url = kept_attr(xml, "href").filter(|u| host(u).is_some())?;
++    // (one that said nothing of itself was named by its address)
++    let title = Some(at("title")).filter(|t| t != short(&url)).unwrap_or_default();
++    Some(Page { url, title, description: at("description"), icon: at("icon"), image: at("image") })
++}
++
++/// `xml` of either as other apps know it: without the icon and picture kept here.
++pub fn plain(xml: &str) -> String {
++    let mut out = xml.to_string();
++    for k in ["description", "icon", "image"] {
++        let Some(v) = kept_attr(&out, k) else { continue };
++        out = out.replacen(&format!(" {k}=\"{}\"", esc_attr(&v)), "", 1);
++    }
++    out
++}
++
++// ---------------------------------------------------------------- what a page says of itself
++
++/// What a page's head says: words as they are, addresses as written (`base` is what relative ones start from).
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Head {
++    pub title: String,
++    pub description: String,
++    /// Its picture, the likelier first.
++    pub images: Vec<String>,
++    /// The site's icons, the better first.
++    pub icons: Vec<String>,
++    pub base: Option<String>,
++}
++
++/// The head of the page `body` (its start is enough), `content_type` as the server said it.
++pub fn read(body: &[u8], content_type: Option<&str>) -> Head {
++    use html5ever::tendril::TendrilSink;
++    use markup5ever_rcdom::{Handle, NodeData, RcDom};
++    let text = decoded(body, content_type);
++    let Ok(dom) = html5ever::parse_document(RcDom::default(), Default::default()).from_utf8().read_from(&mut text.as_bytes()) else { return Head::default() };
++    let attr = |n: &Handle, k: &str| -> Option<String> {
++        let NodeData::Element { attrs, .. } = &n.data else { return None };
++        attrs.borrow().iter().find(|a| a.name.local.as_ref().eq_ignore_ascii_case(k)).map(|a| a.value.trim().to_string()).filter(|v| !v.is_empty())
++    };
++    let (mut metas, mut icons, mut image_src, mut title, mut base): (Vec<(String, String)>, Vec<(i32, String)>, Option<String>, String, Option<String>) = Default::default();
++    let mut todo: Vec<Handle> = vec![dom.document.clone()];
++    while let Some(n) = todo.pop() {
++        if let NodeData::Element { name, .. } = &n.data {
++            match name.local.as_ref() {
++                "meta" => if let (Some(k), Some(v)) = (["property", "name", "itemprop"].iter().find_map(|k| attr(&n, k)), attr(&n, "content")) { metas.push((k.to_ascii_lowercase(), v)) },
++                "base" => base = base.or_else(|| attr(&n, "href")),
++                "link" => if let (Some(rel), Some(href)) = (attr(&n, "rel"), attr(&n, "href")) {
++                    let rel = rel.to_ascii_lowercase();
++                    let size = attr(&n, "sizes").and_then(|s| s.split(['x', 'X', ' ']).next()?.parse::<i32>().ok());
++                    let dark = attr(&n, "media").is_some_and(|m| m.contains("dark"));
++                    let svg = href.split(['?', '#']).next().is_some_and(|h| h.ends_with(".svg")) || attr(&n, "type").is_some_and(|t| t.contains("svg"));
++                    if rel.split_whitespace().any(|r| r == "icon") && !dark {
++                        icons.push((match size { Some(s) if s >= 32 => 4, _ if svg => 3, Some(_) => 0, None => 1 }, href));
++                    } else if rel.starts_with("apple-touch-icon") { icons.push((2, href)) }
++                    else if rel == "image_src" { image_src = image_src.or(Some(href)) }
++                },
++                // (a drawing's own <title>s come later in the page)
++                "title" if title.is_empty() => {
++                    let words: String = n.children.borrow().iter().filter_map(|c| if let NodeData::Text { contents } = &c.data { Some(contents.borrow().to_string()) } else { None }).collect();
++                    title = tidy(&words, 300);
++                }
++                _ => {}
++            }
++        }
++        // (in the page's order: the first child next)
++        todo.extend(n.children.borrow().iter().rev().cloned());
++    }
++    let meta = |k: &str| metas.iter().find(|(m, _)| m == k).map(|(_, v)| v.as_str());
++    let first = |ks: &[&str], most: usize| ks.iter().filter_map(|k| meta(k)).map(|v| tidy(v, most)).find(|v| !v.is_empty());
++    let mut images: Vec<String> = vec![];
++    for i in ["og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src", "image"].iter().filter_map(|k| meta(k)).map(str::to_string).chain(image_src) {
++        if !images.contains(&i) { images.push(i) }
++    }
++    icons.sort_by_key(|(score, _)| -score);
++    Head {
++        title: first(&["og:title", "twitter:title"], 300).unwrap_or(title),
++        description: first(&["og:description", "twitter:description", "description"], 500).unwrap_or_default(),
++        images,
++        icons: icons.into_iter().map(|(_, h)| h).collect(),
++        base,
++    }
++}
++
++/// Words on one line, at most `most` characters of them.
++fn tidy(s: &str, most: usize) -> String {
++    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
++    if s.chars().count() > most { s.chars().take(most - 1).chain(['…']).collect() } else { s }
++}
++
++/// A page's text in the encoding the server or the page names, or the one it looks like.
++fn decoded(body: &[u8], content_type: Option<&str>) -> String {
++    fn charset(s: &str) -> Option<&'static encoding_rs::Encoding> {
++        let s = s.to_ascii_lowercase();
++        let s = s[s.find("charset")? + 7..].trim_start().strip_prefix('=')?.trim_start_matches(['"', '\'', ' ']);
++        encoding_rs::Encoding::for_label(s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))).next()?.as_bytes())
++    }
++    let named = content_type.and_then(charset).or_else(|| charset(&String::from_utf8_lossy(&body[..body.len().min(4096)])));
++    if let Some(e) = named { return e.decode(body).0.into_owned() }
++    match std::str::from_utf8(body) {
++        Ok(s) => s.to_string(),
++        // (cut off in the middle of a character)
++        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&body[..e.valid_up_to()]).into_owned(),
++        Err(_) => crate::text_file::text_of(body).unwrap_or_default(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::docxml::{parse, serialize};
++    use crate::model::Document;
++
++    fn page() -> Page {
++        Page { url: "https://www.example.com/a?b=1&c=\"2\"".into(), title: "A <b> & \"c\"".into(), description: "Says > little".into(), icon: "data:image/png;base64,AA==".into(), image: ".assets/a & b.png".into() }
++    }
++
++    #[test]
++    fn a_web_address_alone() {
++        assert_eq!(pasted(" https://example.com/a?b#c\n").as_deref(), Some("https://example.com/a?b#c"));
++        for s in ["example.com", "看 https://example.com", "https://a.com https://b.com", "ftp://example.com", "https://", "https:///x", "mailto:a@b.c", "javascript:alert(1)", "file:///a", "<https://a.com>", "",
++            // words or a mark right after it: text with an address in it, as ever
++            "https://example.com/a，大家看看", "https://example.com/a。", "https://example.com/a.", "https://example.com/a)", "https://example.com/a`", "https://example.com/a**"] { assert_eq!(pasted(s), None, "{s}"); }
++        for s in ["https://en.wikipedia.org/wiki/A_(b)", "http://localhost:3000/x_", "https://example.com/%E6%8E%92?a=(1)&b"] { assert_eq!(pasted(s).as_deref(), Some(s)); }
++        assert_eq!((host("HTTPS://user:p@www.例子.中国:8080/x"), host("http://localhost:3000")), (Some("例子.中国:8080"), Some("localhost:3000")));
++        assert_eq!((short("https://www.example.com/"), short("http://example.com/a/b/")), ("example.com", "example.com/a/b"));
++    }
++
++    #[test]
++    fn both_forms_come_back_as_they_were_written() {
++        let p = page();
++        let mut t = RichText::plain("前");
++        t.append(&words(&p, false));
++        let doc = Document { blocks: vec![Block::new(BlockKind::Text, t), bookmark(&p)], ..Default::default() };
++        let xml = serialize(&doc);
++        let back = parse(&xml).unwrap();
++        assert_eq!(serialize(&back), xml);
++        assert_eq!(back.blocks[0].text.text, "前\u{fffc}");
++        let m = mentioned(back.blocks[0].text.runs[1].marks.inline.as_ref().unwrap()).unwrap();
++        assert_eq!(m, Page { description: String::new(), image: String::new(), ..p.clone() });
++        assert_eq!(bookmarked(&back.blocks[1].kind), Some(p));
++    }
++
++    #[test]
++    fn what_feishu_wrote_reads_the_same() {
++        let doc = parse("<title></title><p>u <a type=\"url-preview\" href=\"https://e.com\">E</a></p><bookmark href=\"https://e.com/x\"/><bookmark href=\"javascript:alert(1)\" title=\"x\"/>").unwrap();
++        let m = mentioned(doc.blocks[0].text.runs[1].marks.inline.as_ref().unwrap()).unwrap();
++        assert_eq!((m.url.as_str(), m.name(), m.icon.as_str()), ("https://e.com", "E", ""));
++        assert_eq!(bookmarked(&doc.blocks[1].kind).unwrap().name(), "e.com/x");
++        assert_eq!(bookmarked(&doc.blocks[2].kind), None);
++    }
++
++    #[test]
++    fn sent_elsewhere_without_what_only_quiet_keeps() {
++        let BlockKind::Raw { xml, .. } = bookmark(&page()).kind else { unreachable!() };
++        assert_eq!(plain(&xml), "<bookmark href=\"https://www.example.com/a?b=1&amp;c=&quot;2&quot;\" title=\"A &lt;b&gt; &amp; &quot;c&quot;\"/>");
++        assert_eq!(plain(&mention(&page()).xml), "<a type=\"url-preview\" href=\"https://www.example.com/a?b=1&amp;c=&quot;2&quot;\">A &lt;b&gt; &amp; \"c\"</a>");
++        assert_eq!(plain("<bookmark href=\"https://e.com\" title=\"书签\"/>"), "<bookmark href=\"https://e.com\" title=\"书签\"/>");
++    }
++
++    /// The picture is a source of the page's as an image's is: renamed and moved along with the others.
++    #[test]
++    fn its_picture_is_one_of_the_pages_files() {
++        let mut doc = Document { blocks: vec![Block::new(BlockKind::Quote, RichText::default()).with_children(vec![bookmark(&page())]), bookmark(&Page { image: String::new(), ..page() })], ..Default::default() };
++        assert_eq!(doc.asset_sources(), [".assets/a & b.png"]);
++        doc.map_sources(|s| (s == ".assets/a & b.png").then(|| "/x/\"y\" & z.png".into()));
++        assert_eq!(bookmarked(&doc.blocks[0].children[0].kind), Some(Page { image: "/x/\"y\" & z.png".into(), ..page() }));
++        assert_eq!(crate::editor::core::Core::new(doc).asset_refs(), ["/x/\"y\" & z.png"]);
++    }
++
++    #[test]
++    fn a_page_says_what_it_is() {
++        let h = read(r#"<!doctype html><html><head><meta charset="utf-8"><title>
++            Plain &amp; simple </title><!-- <title>no</title> --><script>var s = '<meta property="og:title" content="no">'</script>
++            <meta property="og:title" content="A  page &quot;here&quot;"><meta name="description" content="second"><meta property="og:description" content="first">
++            <meta property="og:image" content="/p.png"><meta name="twitter:image" content="/p.png"><meta name="twitter:image:src" content="https://cdn.e.com/q.png">
++            <link rel="shortcut icon" href="/favicon.ico"><link rel="icon" sizes="16x16" href="/16.png"><link rel="apple-touch-icon" href="/apple.png"><link rel="icon" type="image/svg+xml" href="/i.svg">
++            <link rel="icon" sizes="32x32" media="(prefers-color-scheme: dark)" href="/dark.png"><link rel="icon" sizes="48x48" href="/48.png"><link rel="mask-icon" href="/mask.svg"><base href="https://e.com/d/">
++            </head><body><svg><title>drawing</title></svg></body></html>"#.as_bytes(), None);
++        assert_eq!((h.title.as_str(), h.description.as_str()), ("A page \"here\"", "first"));
++        assert_eq!(h.images, ["/p.png", "https://cdn.e.com/q.png"]);
++        assert_eq!(h.icons, ["/48.png", "/i.svg", "/apple.png", "/favicon.ico", "/16.png"]);
++        assert_eq!(h.base.as_deref(), Some("https://e.com/d/"));
++        let plain = read(b"<title>Only a title</title><p>words", None);
++        assert_eq!((plain.title.as_str(), plain.description.as_str(), plain.icons.len()), ("Only a title", "", 0));
++        assert_eq!(read(b"", None), Head::default());
++        assert_eq!(read(format!("<title>{}</title>", "长".repeat(400)).as_bytes(), None).title.chars().count(), 300);
++    }
++
++    #[test]
++    fn a_page_in_an_older_encoding_or_cut_short() {
++        let gbk = encoding_rs::GBK.encode("<title>中文网页的标题</title>").0.into_owned();
++        assert_eq!(read(&gbk, Some("text/html; charset=GB2312")).title, "中文网页的标题");
++        let gbk = encoding_rs::GBK.encode("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=gbk\"><title>中文网页的标题</title>").0.into_owned();
++        assert_eq!(read(&gbk, Some("text/html")).title, "中文网页的标题");
++        let s = "<title>标题</title><p>正文".as_bytes();
++        assert_eq!(read(&s[..s.len() - 1], None).title, "标题");
++    }
++}
+diff --git a/src/editor/button.rs b/src/editor/button.rs
+index c80592f3b4ac0366e2b4f5a8e99b06a8f74e4040..a736fc2426906cb3cacc6b5d505b3ee8e3041c0a 100644
+--- a/src/editor/button.rs
++++ b/src/editor/button.rs
+@@ -152,6 +152,7 @@ impl Editor {
+         if let Some(id) = self.core.footnote_at(at) {
+             return self.jump_to_footnote(&id, cx);
+         }
++        if let Some(page) = self.core.web_mention_at(at) { return super::web_video::open_page(&page.url, cx) }
+         if let Some(l) = self.core.doc_link_at(at) {
+             if crate::rich_text::text::DOC_TITLES.with(|t| t.borrow().contains_key(&l.id)) {
+                 cx.emit(EditorEvent::OpenDoc(l.id, self.link_ui.click_in));
+@@ -208,9 +209,9 @@ impl Editor {
+         } else {
+             self.btn.target
+         };
+-        // A 日期提醒's card waits longer.
++        // A 日期提醒's card waits longer, a web page's 提及's too.
+         let delay = match want {
+-            Some(p) if self.core.reminder_at(p).is_some() => super::reminder::show_delay(),
++            Some(p) if self.core.reminder_at(p).is_some() || self.core.web_mention_at(p).is_some() => super::reminder::show_delay(),
+             Some(_) => SHOW_DELAY,
+             None => HIDE_DELAY,
+         };
+@@ -259,6 +260,7 @@ impl Editor {
+         if self.core.doc_link_at(at_).is_some() && !self.markdown && !self.read_only {
+             return self.mention_card(at_, cx);
+         }
++        if let Some(page) = self.core.web_mention_at(at_) { return self.web_mention_card(at_, page, cx) }
+         self.core.button_at(at_)?;
+         let r = self.probed(Probe::Button(at_))?;
+         let w = 4. + 28. + 4.;
+diff --git a/src/editor/image.rs b/src/editor/image.rs
+index f515bf4ad80494c6379c044a6c49917aa44881b4..4051637ad8c6f80d8e8b272b5fcfc190314a8f86 100644
+--- a/src/editor/image.rs
++++ b/src/editor/image.rs
+@@ -2543,9 +2543,9 @@ fn next_downloads(remote: &HashMap<String, Remote>) -> Vec<String> {
+ 
+ // The image crate can encode AVIF without having an AVIF decoder. Prefer formats
+ // both fetch paths can display when a CDN negotiates the response (#607, #701).
+-const IMAGE_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.1";
++pub(super) const IMAGE_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.1";
+ 
+-const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
++pub(super) const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+ 
+ /// The longest one picture takes, every Referer and retry together (#683): each try had a minute of its own, and
+ /// curl waits as long as a busy host's Retry-After says, so a few pictures spun on and the rest waited behind them.
+diff --git a/src/editor/link.rs b/src/editor/link.rs
+index c1d2cdb382b426347938585b1b13f850c06fa7f7..8d112946cb4c7bd269e6df6eda66cfe0536e6aa5 100644
+--- a/src/editor/link.rs
++++ b/src/editor/link.rs
+@@ -591,7 +591,7 @@ impl Editor {
+         let more = self.link_ui.more;
+         let submenu = more.then(|| {
+             let u = url.clone();
+-            let other = super::paste_ask::Kind::of(&url).filter(|(_, k)| !self.read_only && k.fits(self)).map(|(u, k)| (lr.0, u, k));
++            let (other, at) = (if self.read_only { vec![] } else { super::paste_ask::Kind::all(&url, |k| k.fits(self, lr.0)) }, lr.1.start);
+             // A file or folder on this computer: where it is, too.
+             let here = crate::external_link::local_path(&url).filter(|_| crate::local_files::can_reveal() && !cfg!(target_os = "ios"));
+             Popover::new("link-card-more")
+@@ -607,7 +607,7 @@ impl Editor {
+                     e.link_ui.more = false;
+                     e.toast_kind(ToastKind::Success, crate::l10n::text("链接已复制到剪贴板"), cx);
+                 })))
+-                .when_some(other, |m, (b, u, k)| m.child(k.item().on_click(cx.listener(move |e, _, window, cx| { e.hide_link_card(cx); e.turn_link(k, b, &u, window, cx) }))))
++                .children(other.into_iter().map(|(u, k)| { let b = lr.0; k.item(self.markdown).on_click(cx.listener(move |e, _, window, cx| { e.hide_link_card(cx); e.turn_link(k, b, at, &u, window, cx) })) }))
+                 .when_some(here, |m, p| m.child(menu_item("lc-reveal", "folder", crate::local_files::show_in_files()).on_click(cx.listener(move |e, _, _, cx| {
+                     e.link_ui.more = false;
+                     if !p.exists() { e.toast_kind(ToastKind::Error, crate::l10n::tr("文件已移走或删除", "The file was moved or deleted"), cx) }
+diff --git a/src/editor/mod.rs b/src/editor/mod.rs
+index 1d5439adb64ab253df2b083355495cf32a83cf10..ef05ee3b55d079d1359d1a51aa4aa7dd48e967e2 100644
+--- a/src/editor/mod.rs
++++ b/src/editor/mod.rs
+@@ -65,6 +65,7 @@ pub mod view;
+ mod paste_ask;
+ mod post_card;
+ mod web_video;
++mod web_link;
+ #[cfg(not(any(mobile, target_family = "wasm")))]
+ mod x_post;
+ 
+diff --git a/src/editor/overlays.rs b/src/editor/overlays.rs
+index fc8aeb3afd36de327fccd7c5bf97dfe41d3a2b99..faf3c11df3441f473074bb5cddf8ebafed222fa5 100644
+--- a/src/editor/overlays.rs
++++ b/src/editor/overlays.rs
+@@ -130,6 +130,7 @@ pub fn kind_icon(k: &BlockKind) -> &'static str {
+         BlockKind::Table(_) => "table",
+         BlockKind::Grid | BlockKind::Column { .. } => "columns-2",
+         BlockKind::Raw { .. } if super::web_video::shows(k) => "circle-play",
++        BlockKind::Raw { .. } if fdl_core::web_link::bookmarked(k).is_some() => "view-card",
+         BlockKind::Raw { .. } => "file-text",
+         BlockKind::SubPageList => "list-tree",
+         BlockKind::Html(_) => "code",
+@@ -150,7 +151,7 @@ pub fn kind_color(k: &BlockKind) -> Hsla {
+         BlockKind::Divider | BlockKind::Callout { .. } => menus::ORANGE,
+         BlockKind::Image { .. } => menus::YELLOW,
+         BlockKind::Table(_) | BlockKind::DataTable(_) => menus::TEAL,
+-        BlockKind::Raw { .. } if super::web_video::shows(k) => menus::WATHET,
++        BlockKind::Raw { .. } if super::web_video::shows(k) || fdl_core::web_link::bookmarked(k).is_some() => menus::WATHET,
+         BlockKind::Raw { .. } => menus::NEUTRAL,
+         BlockKind::Countdown(_) => menus::ORANGE,
+         BlockKind::Board(_) => menus::GREEN,
+@@ -446,6 +447,7 @@ impl Editor {
+         out.extend(self.ask_menu(window, cx));
+         #[cfg(not(any(mobile, target_family = "wasm")))]
+         out.extend(self.post_hints());
++        out.extend(self.page_hints());
+         out.extend(self.callout_bar(cx));
+         out.extend(self.brush_pointer(window));
+         if let Some(t) = self.toolbar(window, cx) {
+@@ -917,6 +919,7 @@ impl Editor {
+         if let BlockKind::Table(t) = &kind {
+             return self.table_block_menu(block, (t.header_rows > 0, t.header_col), sub, origin, cx);
+         }
++        let bookmark = self.bookmark_rows(b, cx);
+         let shape = menus::MenuShape::of(&kind);
+         // 两端对齐只出现在有正文的段落上：标题、表格单元格与引用容器不提供。
+         let offer_justify = menus::justify_offered(&self.core, block);
+@@ -995,6 +998,7 @@ impl Editor {
+                     cx.notify();
+                 })));
+         }
++        for r in bookmark { m = m.child(r.on_mouse_move(set_sub(None))); }
+         m = m
+             .child(separator_h().on_mouse_move(set_sub(None)))
+             .child(row("bm-cut", "scissors", crate::l10n::text("剪切"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Cut)))
+@@ -1083,6 +1087,7 @@ impl Editor {
+         let Some(b) = self.core.block(block) else { return 0. };
+         // 剪切 / 复制 / 评论 / 删除 (and an attachment's 下载 on the web, a JSON or plain code block's
+         // 格式化 JSON / 压缩 JSON) sit between two separators.
++        let own = if fdl_core::web_link::bookmarked(&b.kind).is_some() { 3. * ROW_H } else { 0. };
+         let rows = 4. - if self.no_comments { 1. } else { 0. } + if menu_downloads(&b.kind) { 1. } else { 0. } + if menu_json(&b.kind) { 2. } else { 0. };
+         #[cfg(not(any(mobile, target_family = "wasm")))]
+         let rows = rows + if super::picgo::local_source(&b.kind).is_some() { 1. } else { 0. };
+@@ -1094,7 +1099,7 @@ impl Editor {
+         let grid = if shape.turn_items().is_empty() { 0. } else { 4. + 24. * 2. + 12. + 4. + SEP_H };
+         let color = if shape == menus::MenuShape::Text { ROW_H } else { 0. };
+         let lines = if menu_line_numbers(&b.kind, self.markdown).is_some() { ROW_H } else { 0. };
+-        PAD + grid + ROW_H + color + lines + tail
++        PAD + grid + ROW_H + color + lines + own + tail
+     }
+ 
+     // ---- color panels
+diff --git a/src/editor/paste_ask.rs b/src/editor/paste_ask.rs
+index b0289f5b9c4f1d37f87be649491a0999d3050deb..6a99a154167a375cedbac80f2c683a447fbf65b8 100644
+--- a/src/editor/paste_ask.rs
++++ b/src/editor/paste_ask.rs
+@@ -1,17 +1,17 @@
+-//! A link pasted alone on an empty line stays a link, and asks what else it could be: 保留链接, or the video it is
+-//! the address of (web_video.rs). Nothing is loaded before the other is chosen: typing on, Enter, Esc or a press
+-//! elsewhere keeps the link; ↓ then Enter, or a click, takes the other.
++//! A web address pasted stays a link, and the menu under it asks what else it could be, as Notion's does: URL, 提及,
++//! 书签 (web_link), or the video or post it is the address of (web_video.rs, x_post). Nothing is loaded before one is
++//! chosen: typing on, Enter, Esc or a press elsewhere keeps the link; ↓ then Enter, or a click, takes another.
+ use super::{core::{EditKind, Pos, Selection}, overlays::at, view::{Editor, ListKey}};
+-use crate::design::{MenuItem, Popover};
++use crate::design::{MenuItem, MenuLabel, Popover};
+ use crate::editor_ui::ToastKind;
+ use crate::l10n::tr;
+-use crate::model::{BlockId, BlockKind, Marks};
+-use fdl_core::{web_video, x_post};
++use crate::model::{Block, BlockId, BlockKind, Marks, RichText};
++use fdl_core::{web_link, web_video, x_post};
+ use gpui::*;
+ 
+ /// What a link can be besides a link.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+-pub enum Kind { Video, /** x_post.rs */ Post }
++pub enum Kind { Video, /** x_post */ Post, /** web_link */ Mention, Bookmark }
+ 
+ impl Kind {
+     /// What `text` is the address of, alone in what was pasted or typed: the address as kept, and its kind.
+@@ -19,21 +19,38 @@ impl Kind {
+         web_video::pasted(text).map(|u| (u, Kind::Video)).or_else(|| x_post::pasted(text).map(|u| (u, Kind::Post)))
+     }
+ 
+-    /// Whether this page can keep it.
+-    pub(super) fn fits(self, e: &Editor) -> bool {
++    /// All that `text` can be besides a link, of what `fits`: what it is the address of first.
++    pub(super) fn all(text: &str, fits: impl Fn(Kind) -> bool) -> Vec<(String, Kind)> {
++        let page = web_link::pasted(text);
++        Kind::of(text).into_iter().chain([Kind::Mention, Kind::Bookmark].into_iter().filter_map(|k| Some((page.clone()?, k)))).filter(|(_, k)| fits(*k)).collect()
++    }
++
++    /// Whether this page can keep it in place of a link in `block`.
++    pub(super) fn fits(self, e: &Editor, block: BlockId) -> bool {
+         match self {
++            Kind::Mention => cfg!(not(any(mobile, target_family = "wasm"))) && e.card.is_none(),
++            Kind::Bookmark => Kind::Mention.fits(e, block) && !e.markdown && e.core.cell_of(block).is_none(),
+             Kind::Video => cfg!(target_os = "macos") && !e.markdown && e.card.is_none(),
+             Kind::Post => cfg!(not(any(mobile, target_family = "wasm"))) && e.card.is_none(),
+         }
+     }
+ 
+-    fn row(self) -> (&'static str, &'static str) {
+-        match self { Kind::Video => ("circle-play", tr("显示为视频", "Show as video")), Kind::Post => ("comment", tr("保存为帖子", "Save the post")) }
++    /// Its glyph and name (`markdown`: a note that keeps a page's title as its link's words).
++    fn row(self, markdown: bool) -> (&'static str, &'static str) {
++        match self {
++            Kind::Video => ("circle-play", tr("视频", "Video")),
++            Kind::Post => ("comment", tr("帖子", "Post")),
++            Kind::Mention if markdown => ("view-text", tr("网页标题", "Page title")),
++            Kind::Mention => ("view-text", tr("提及", "Mention")),
++            Kind::Bookmark => ("view-card", tr("书签", "Bookmark")),
++        }
+     }
+ 
+     /// Its row in a link's 更多.
+-    pub(super) fn item(self) -> MenuItem {
++    pub(super) fn item(self, markdown: bool) -> MenuItem {
+         match self {
++            Kind::Mention => MenuItem::new("lc-mention").editor_icon("view-text").label(if markdown { tr("显示网页标题", "Show page title") } else { tr("转为提及", "Turn into mention") }),
++            Kind::Bookmark => MenuItem::new("lc-bookmark").editor_icon("view-card").label(tr("转为书签", "Turn into bookmark")),
+             Kind::Video => MenuItem::new("lc-video").icon("eye-open").label(tr("转为视频", "Show as video")),
+             Kind::Post => MenuItem::new("lc-post").editor_icon("comment").label(tr("转为帖子", "Save the post")),
+         }
+@@ -44,12 +61,22 @@ impl Kind {
+         match self {
+             Kind::Video => tr("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", "Works with video links from YouTube, Bilibili, Tencent Video and Vimeo"),
+             Kind::Post => tr("请输入 X 上一条帖子的链接", "Enter the link of a post on X"),
++            Kind::Mention | Kind::Bookmark => tr("请输入有效的链接", "Enter a valid link"),
+         }
+     }
+ }
+ 
++/// The words of the link to `url` that is all `html` has, or the address when it has nothing else; None when it has more.
++fn link_words(html: &[Block], url: &str) -> Option<String> {
++    let [b] = html else { return html.is_empty().then(|| url.to_string()) };
++    let words = b.text.text.trim();
++    let same = matches!(b.kind, BlockKind::Text) && b.children.is_empty() && !words.contains('\n')
++        && b.text.spans().all(|(r, m)| m.inline.is_none() && (m.link.as_deref() == Some(url) || b.text.text[r].trim().is_empty() || m.link.is_none() && words == url));
++    same.then(|| if words.is_empty() { url.to_string() } else { words.to_string() })
++}
++
+ #[derive(Clone)]
+-pub struct Ask { block: BlockId, url: String, kind: Kind, /** ↓ is on the second row. */ other: bool }
++pub struct Ask { block: BlockId, at: usize, /** The link's words: the address, or the title it was copied with. */ words: String, url: String, kinds: Vec<(String, Kind)>, /** The row ↓ is on; 0: the link as it is. */ row: usize }
+ 
+ #[derive(Default)]
+ pub struct Asks {
+@@ -60,47 +87,60 @@ pub struct Asks {
+ }
+ 
+ impl Editor {
+-    /// ⌘V of such an address on an empty line: the link, and the question under it.
+-    pub(super) fn paste_asking(&mut self, text: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+-        if self.core.in_block_mode() || !self.core.sel.is_collapsed() { return false }
+-        let id = self.core.sel.head.block;
+-        if !self.core.block(id).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty()) || self.core.cell_of(id).is_some() { return false }
+-        let Some((url, kind)) = text.and_then(Kind::of).filter(|(_, k)| k.fits(self)) else { return false };
++    /// ⌘V of a web address alone: the link, and the question under it. `html`: the clipboard's, where a browser may put
++    /// the page's title as the link's words; with more in it than that link, the paste goes the usual way.
++    pub(super) fn paste_asking(&mut self, text: Option<&str>, html: impl FnOnce() -> Option<String>, window: &mut Window, cx: &mut Context<Self>) -> bool {
++        if self.core.in_block_mode() || !self.core.sel.is_collapsed() || self.core.cell_sel.is_some() { return false }
++        let Pos { block: id, offset: at } = self.core.sel.head;
++        let (Some(text), Some(b)) = (text, self.core.block(id)) else { return false };
++        if !b.kind.has_text() || self.core.is_code(id) { return false }
++        // (a card of its own takes a line of its own)
++        let alone = matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty() && self.core.cell_of(id).is_none();
++        let kinds = Kind::all(text, |k| (alone || k == Kind::Mention) && k.fits(self, id));
++        let Some(url) = kinds.first().map(|(u, _)| u.clone()) else { return false };
++        let Some(words) = html().map_or_else(|| Some(url.clone()), |h| link_words(&crate::paste::html_to_blocks(&h), &url)) else { return false };
+         self.core.checkpoint(EditKind::Other);
+-        if let Some(t) = self.core.text_mut(id) { t.push(&url, Marks { link: Some(url.clone()), ..Default::default() }) }
++        if let Some(t) = self.core.text_mut(id) {
++            let mut ins = RichText::default();
++            ins.push(&words, Marks { link: Some(url.clone()), code: false, ..t.marks_at(at) });
++            t.replace(at..at, &ins);
++        }
+         self.core.break_coalescing();
+-        self.core.sel = Selection::caret(Pos::new(id, url.len()));
++        self.core.sel = Selection::caret(Pos::new(id, at + words.len()));
+         self.slash = None;
+         self.changed(window, cx);
+-        self.asks.now = Some(Ask { block: id, url, kind, other: false });
++        self.asks.now = Some(Ask { block: id, at, words, url, kinds, row: 0 });
+         true
+     }
+ 
+     /// The question while it stands: the link as pasted, the caret still after it.
+     pub(super) fn asking(&self) -> Option<&Ask> {
+         let a = self.asks.now.as_ref()?;
+-        let here = self.core.sel == Selection::caret(Pos::new(a.block, a.url.len())) && !self.core.in_block_mode() && self.marked.is_none();
+-        (here && !self.read_only && self.menu.is_none() && self.core.text_of(a.block).is_some_and(|t| t.text == a.url)).then_some(a)
++        let end = a.at + a.words.len();
++        let here = self.core.sel == Selection::caret(Pos::new(a.block, end)) && !self.core.in_block_mode() && self.marked.is_none();
++        (here && !self.read_only && self.menu.is_none() && self.core.text_of(a.block).is_some_and(|t| t.text.get(a.at..end) == Some(&a.words))).then_some(a)
+     }
+ 
+     pub(super) fn stop_asking(&mut self) { self.asks.now = None }
+ 
+-    /// The keys of its two rows; false: the key is the page's (Enter right after the paste, a new line).
++    /// The keys of its rows; false: the key is the page's (Enter right after the paste, a new line).
+     pub(super) fn ask_key(&mut self, key: &ListKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
+-        let Some(other) = self.asking().map(|a| a.other) else { self.asks.now = None; return false };
++        let Some((row, rows)) = self.asking().map(|a| (a.row, a.kinds.len() + 1)) else { self.asks.now = None; return false };
+         cx.notify();
+-        match key {
+-            ListKey::Up | ListKey::Down => if let Some(a) = &mut self.asks.now { a.other = !other },
+-            ListKey::Enter if other => self.take_ask(window, cx),
++        let to = match key {
++            ListKey::Up => (row + rows - 1) % rows,
++            ListKey::Down => (row + 1) % rows,
++            ListKey::Enter if row > 0 => { self.take_ask(row, window, cx); return true }
+             _ => { self.asks.now = None; return false }
+-        }
++        };
++        if let Some(a) = &mut self.asks.now { a.row = to }
+         true
+     }
+ 
+-    fn take_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++    fn take_ask(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+         let Some(a) = self.asking().cloned() else { return };
+         self.asks.now = None;
+-        self.turn_link(a.kind, a.block, &a.url, window, cx);
++        if let Some((url, kind)) = row.checked_sub(1).and_then(|i| a.kinds.get(i)) { self.turn_link(*kind, a.block, a.at, url, window, cx) }
+     }
+ 
+     /// 「/」 › 网页视频: the link panel, for the address alone.
+@@ -114,36 +154,42 @@ impl Editor {
+         let typed = self.link_field.read(cx).text.trim().to_string();
+         let Some((url, _)) = Kind::of(&typed).or_else(|| Kind::of(&format!("https://{typed}"))).filter(|(_, k)| *k == kind) else { return self.toast_kind(ToastKind::Info, kind.wants(), cx) };
+         self.close_link_panel(window, cx);
+-        self.turn_link(kind, block, &url, window, cx);
++        self.turn_link(kind, block, 0, &url, window, cx);
+     }
+ 
+-    /// The link `url` in `block`, made what it is the address of.
+-    pub(super) fn turn_link(&mut self, kind: Kind, block: BlockId, url: &str, window: &mut Window, cx: &mut Context<Self>) {
++    /// The link `url` in `block` (the one at byte `at`), made what it is the address of.
++    pub(super) fn turn_link(&mut self, kind: Kind, block: BlockId, at: usize, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+         match kind {
+             Kind::Video => self.show_video(block, url, window, cx),
+             Kind::Post => {
+                 #[cfg(not(any(mobile, target_family = "wasm")))]
+                 self.save_post(block, url, window, cx);
+             }
++            Kind::Mention | Kind::Bookmark => {
++                #[cfg(not(any(mobile, target_family = "wasm")))]
++                self.read_page(kind, block, at, url, window, cx);
++                let _ = at;
++            }
+         }
+     }
+ 
+     pub(super) fn ask_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+         let a = self.asking().filter(|_| self.focus.is_focused(window))?;
+-        let (p, lh) = self.point_of(Pos::new(a.block, 0))?;
+-        let (icon, label) = a.kind.row();
++        let (p, lh) = self.point_of(Pos::new(a.block, a.at))?;
+         // Not lit by the pointer resting there: Enter after a paste is a new line, unless ↓ said otherwise.
+-        let row = |other: bool, icon: &'static str, label: &'static str| MenuItem::new(if other { "ask-other" } else { "ask-link" }).editor_icon(icon).label(label).selected(other && a.other)
++        let rows = std::iter::once(("link", if a.words == a.url { "URL" } else { tr("链接", "Link") })).chain(a.kinds.iter().map(|(_, k)| k.row(self.markdown))).enumerate().map(|(i, (icon, label))| MenuItem::new(("ask", i)).editor_icon(icon).label(label).selected(i > 0 && i == a.row)
+             .on_mouse_down(MouseButton::Left, cx.listener(move |e, _: &MouseDownEvent, window, cx| {
+                 cx.stop_propagation();
+                 window.prevent_default();
+-                if other { e.take_ask(window, cx) } else { e.asks.now = None }
++                e.take_ask(i, window, cx);
+                 cx.notify();
+-            }));
+-        let el = Popover::new("paste-ask").menu().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+-            .child(row(false, "link", tr("保留链接", "Keep the link"))).child(row(true, icon, label));
++            })));
++        let rows: Vec<MenuItem> = rows.collect();
++        let tall = 40. + 32. * rows.len() as f32;
++        let el = Popover::new("paste-ask").menu().w(px(168.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
++            .child(MenuLabel::new(tr("粘贴为", "Paste as"))).children(rows);
+         let below = point(p.x, p.y + lh + px(4.));
+-        let room = f32::from(window.viewport_size().height) - f32::from(below.y) > 90.;
++        let room = f32::from(window.viewport_size().height) - f32::from(below.y) > tall;
+         Some(if room { at(self.rel(below), Anchor::TopLeft, el) } else { at(self.rel(point(p.x, p.y - px(4.))), Anchor::BottomLeft, el) })
+     }
+ }
+@@ -167,22 +213,21 @@ mod tests {
+     #[gpui::test]
+     fn only_down_and_enter_take_the_other(cx: &mut TestAppContext) {
+         let (e, cx) = open(cx);
+-        let paste = |e: &mut Editor, i: usize, text: &str, window: &mut Window, cx: &mut Context<Editor>| { let b = e.core.doc.blocks[i].id; e.core.sel = Selection::caret(Pos::new(b, e.core.text_of(b).unwrap().len())); e.paste_asking(Some(text), window, cx) };
++        let paste = |e: &mut Editor, i: usize, text: &str, window: &mut Window, cx: &mut Context<Editor>| { let b = e.core.doc.blocks[i].id; e.core.sel = Selection::caret(Pos::new(b, e.core.text_of(b).unwrap().len())); e.paste_asking(Some(text), || None, window, cx) };
+         e.update_in(cx, |e, window, cx| {
+-            assert!(!paste(e, 0, POST, window, cx), "after words it is a plain paste");
+-            assert!(!paste(e, 1, "https://example.com", window, cx));
+             assert!(!paste(e, 1, &format!("{POST} {POST}"), window, cx));
+             assert!(paste(e, 1, POST, window, cx));
+             let t = &e.core.doc.blocks[1].text;
+             assert_eq!((t.text.as_str(), t.runs[0].marks.link.as_deref()), (POST, Some(POST)));
+-            assert!(e.asking().is_some_and(|a| a.kind == Kind::Post && !a.other));
++            assert!(e.asking().is_some_and(|a| a.kinds.iter().map(|k| k.1).eq([Kind::Post, Kind::Mention, Kind::Bookmark]) && a.row == 0));
+             // Enter at once: the page's own
+             assert!(!e.ask_key(&ListKey::Enter, window, cx));
+             assert!(e.asking().is_none());
+             e.core.undo();
+             assert!(paste(e, 1, POST, window, cx));
+-            assert!(e.ask_key(&ListKey::Down, window, cx) && e.asking().unwrap().other);
+-            assert!(e.ask_key(&ListKey::Down, window, cx) && !e.asking().unwrap().other);
++            assert!(e.ask_key(&ListKey::Down, window, cx) && e.asking().unwrap().row == 1);
++            assert!(e.ask_key(&ListKey::Up, window, cx) && e.asking().unwrap().row == 0);
++            assert!(e.ask_key(&ListKey::Up, window, cx) && e.asking().unwrap().row == 3, "round to the last");
+             // the caret gone from behind the link: no question
+             let first = e.core.doc.blocks[0].id;
+             e.core.sel = Selection::caret(Pos::new(first, 0));
+@@ -190,6 +235,40 @@ mod tests {
+         });
+     }
+ 
++    /// Any page's address is asked about, among words too: there it can be a 提及, and a card only on a line of its own.
++    #[gpui::test]
++    fn an_address_among_words_can_be_a_mention(cx: &mut TestAppContext) {
++        let (e, cx) = open(cx);
++        e.update_in(cx, |e, window, cx| {
++            let (first, second) = (e.core.doc.blocks[0].id, e.core.doc.blocks[1].id);
++            let kinds = |e: &Editor| e.asking().map(|a| a.kinds.iter().map(|k| k.1).collect::<Vec<_>>());
++            e.core.sel = Selection::caret(Pos::new(first, 0));
++            assert!(e.paste_asking(Some("https://example.com/a "), || None, window, cx));
++            assert_eq!((e.core.doc.blocks[0].text.text.as_str(), kinds(e)), ("https://example.com/a字", Some(vec![Kind::Mention])));
++            e.core.undo();
++            assert_eq!(e.core.doc.blocks[0].text.text, "字");
++            e.core.sel = Selection::caret(Pos::new(first, 3));
++            assert!(e.paste_asking(Some(POST), || None, window, cx) && kinds(e) == Some(vec![Kind::Mention]));
++            e.core.sel = Selection::caret(Pos::new(second, 0));
++            assert!(e.paste_asking(Some("https://example.com/a"), || None, window, cx) && kinds(e) == Some(vec![Kind::Mention, Kind::Bookmark]));
++            e.core.undo();
++            for s in ["example.com", "mailto:a@b.c", "看 https://example.com", "https://a.com\nhttps://b.com"] { assert!(!e.paste_asking(Some(s), || None, window, cx), "{s}"); }
++            assert!(!e.paste_asking(None, || None, window, cx));
++            // copied with its title, as Edge does: the title, linked; with more beside it, the usual paste
++            let html = |s: &str| Some(s.to_string());
++            assert!(e.paste_asking(Some("https://example.com/a"), || html("<meta charset=utf-8><a href=\"https://example.com/a\">标题</a>"), window, cx) && kinds(e) == Some(vec![Kind::Mention, Kind::Bookmark]));
++            assert_eq!((e.core.doc.blocks[1].text.text.as_str(), e.core.doc.blocks[1].text.runs[0].marks.link.as_deref()), ("标题", Some("https://example.com/a")));
++            e.core.undo();
++            assert!(e.paste_asking(Some("https://example.com/a"), || html("<a href=\"https://example.com/a\">https://example.com/a</a>"), window, cx) && e.core.doc.blocks[1].text.text == "https://example.com/a");
++            e.core.undo();
++            assert!(!e.paste_asking(Some("https://example.com/a"), || html("<p>看 <a href=\"https://example.com/a\">标题</a></p>"), window, cx));
++            assert!(e.core.doc.blocks[1].text.is_empty());
++            // a Markdown note has no cards
++            e.markdown = true;
++            assert!(e.paste_asking(Some("https://example.com/a"), || None, window, cx) && kinds(e) == Some(vec![Kind::Mention]));
++        });
++    }
++
+     #[cfg(target_os = "macos")]
+     #[gpui::test]
+     fn a_video_is_one_when_asked_for(cx: &mut TestAppContext) {
+@@ -197,7 +276,7 @@ mod tests {
+         e.update_in(cx, |e, window, cx| {
+             let b = e.core.doc.blocks[1].id;
+             e.core.sel = Selection::caret(Pos::new(b, 0));
+-            assert!(e.paste_asking(Some("https://youtu.be/aqz-KE-bpKQ"), window, cx));
++            assert!(e.paste_asking(Some("https://youtu.be/aqz-KE-bpKQ"), || None, window, cx));
+             assert!(web_video::address(&e.core.doc.blocks[1].kind).is_none());
+             assert!(e.ask_key(&ListKey::Down, window, cx) && e.ask_key(&ListKey::Enter, window, cx));
+             assert!(web_video::address(&e.core.doc.blocks[1].kind).is_some() && e.asking().is_none());
+diff --git a/src/editor/render.rs b/src/editor/render.rs
+index fd218383c95ab7b602411a4ca4e29a0c52008675..af4fca43047ef6ecb6cb8b2e02ba0a4eaab80c88 100644
+--- a/src/editor/render.rs
++++ b/src/editor/render.rs
+@@ -715,6 +715,7 @@ impl R<'_> {
+             BlockKind::Grid => self.grid(b, env, cx),
+             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
+             BlockKind::Raw { .. } if super::web_video::shows(&b.kind) => self.web_video(b, env, cx),
++            BlockKind::Raw { .. } if let Some(page) = fdl_core::web_link::bookmarked(&b.kind) => self.bookmark_card(b, page, env, cx),
+             BlockKind::Raw { tag, .. } => div()
+                 .px(px(12.))
+                 .py(px(8.))
+@@ -2790,6 +2791,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
+             BlockKind::Grid => self.grid(b, env, cx),
+             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
+             BlockKind::Raw { .. } if super::web_video::shows(&b.kind) => self.web_video(b, env, cx),
++            BlockKind::Raw { .. } if let Some(page) = fdl_core::web_link::bookmarked(&b.kind) => self.bookmark_card(b, page, env, cx),
+             BlockKind::Raw { tag, .. } => div()
+                 .px(px(12.))
+                 .py(px(8.))
+diff --git a/src/editor/view.rs b/src/editor/view.rs
+index 83bfd5e4f75996049bd4636f09f9b3f29512e379..be7604376b1982da6a4231c3502ac86a25117e1e 100644
+--- a/src/editor/view.rs
++++ b/src/editor/view.rs
+@@ -456,6 +456,7 @@ pub struct Editor {
+     pub(super) asks: super::paste_ask::Asks,
+     #[cfg(not(any(mobile, target_family = "wasm")))]
+     pub(super) posts: super::x_post::Posts,
++    pub(super) pages: super::web_link::Pages,
+     pub(super) videos: super::web_video::VideoUi,
+     pub(super) html_hover: Option<BlockId>,
+     pub(super) html_armed: Option<BlockId>,
+@@ -906,6 +907,7 @@ impl Editor {
+             asks: Default::default(),
+             #[cfg(not(any(mobile, target_family = "wasm")))]
+             posts: Default::default(),
++            pages: Default::default(),
+             videos: Default::default(),
+             html_hover: None,
+             html_armed: None,
+@@ -3022,7 +3024,10 @@ impl Editor {
+             self.slash = None;
+             return self.changed(window, cx);
+         }
+-        if !plain && !prefs.paste_plain && text_clip && meta.is_none() && self.paste_asking(text.as_deref(), window, cx) { return }
++        if !plain && !prefs.paste_plain && text_clip && meta.is_none() {
++            let html = || match &fake { Some(f) => f.html.clone(), None => crate::clipboard::clipboard_html(item.as_ref()) };
++            if self.paste_asking(text.as_deref(), html, window, cx) { return }
++        }
+         // A picture file copied in the Finder comes with a bitmap too (its icon, a small thumbnail):
+         // the file itself wins while it can be read; WeChat's, out of reach, still gives its bitmap
+         // (#450, from Acaibird's patch).
+diff --git a/src/editor/web_link/client.rs b/src/editor/web_link/client.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ac9f42900771ab8578ed47513a95dd40694e944
+--- /dev/null
++++ b/src/editor/web_link/client.rs
+@@ -0,0 +1,229 @@
++//! Asking a web page what it is: its title, what it says of itself, its site's icon and its picture. Asked once,
++//! when a link is made a 提及 or 书签, and of that page alone; nothing in it is run.
++use crate::editor::image::{BROWSER_UA, IMAGE_ACCEPT};
++use crate::rich_text::site_icon;
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++use fdl_core::remote::UreqHttp;
++use fdl_core::web_link::{self, Page};
++use std::time::Duration;
++use url::{Host, Url};
++
++/// Enough of a page for its head, scripts put before it included.
++const PAGE: u64 = 3 << 20;
++const ICON: u64 = 512 << 10;
++const PICTURE: u64 = 12 << 20;
++/// A picture is kept no longer than this: a card shows it at a fifth of that.
++const LONG: u32 = 1200;
++/// An icon's longer side, in its own pixels: sharp at a line's height on a Retina screen.
++const SIDE: u32 = 32;
++
++/// The page couldn't be reached.
++#[derive(Debug, PartialEq)]
++pub(super) struct Offline;
++
++#[derive(Debug)]
++pub(super) struct Found { pub page: Page, /** The picture to put beside the note, and its extension. */ pub picture: Option<(Vec<u8>, &'static str)> }
++
++/// What came: its status, its type, its bytes and the address it came from in the end.
++struct Answer { status: u16, kind: String, body: Vec<u8>, from: Url }
++
++/// An address of this computer or the network it is in.
++fn near(u: &Url) -> bool {
++    let v4 = |a: std::net::Ipv4Addr| a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified() || a.is_broadcast() || a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64;
++    match u.host() {
++        Some(Host::Ipv4(a)) => v4(a),
++        Some(Host::Ipv6(a)) => a.is_loopback() || a.is_unspecified() || a.segments()[0] & 0xfe00 == 0xfc00 || a.segments()[0] & 0xffc0 == 0xfe80 || a.to_ipv4_mapped().is_some_and(v4),
++        Some(Host::Domain(d)) => { let d = d.trim_end_matches('.'); !d.contains('.') || [".localhost", ".local", ".lan", ".internal", ".home.arpa"].iter().any(|s| d.ends_with(s)) }
++        None => true,
++    }
++}
++
++/// How a page and what it names are asked for. Near ones straight; the others by the usual route, and nothing out
++/// there sends one to an address in here (`home`: the page is in here itself).
++struct Web { home: bool, here: UreqHttp, out: UreqHttp }
++
++impl Web {
++    fn get(&self, url: &Url, accept: &str, referer: Option<&Url>, within: u64, most: u64) -> Result<Answer, Offline> {
++        let mut headers: Vec<(String, String)> = [("User-Agent", BROWSER_UA), ("Accept", accept), ("Accept-Language", crate::l10n::tr("zh-CN,zh;q=0.9,en;q=0.8", "en-US,en;q=0.9"))].map(|(k, v)| (k.into(), v.into())).to_vec();
++        if let Some(r) = referer { headers.push(("Referer".into(), r.origin().ascii_serialization() + "/")) }
++        let until = web_time::Instant::now() + Duration::from_secs(within);
++        let mut from = url.clone();
++        for _ in 0..10 {
++            let near = near(&from);
++            if near && !self.home { return Err(Offline) }
++            let r = if near { &self.here } else { &self.out }.get_start(from.as_str(), headers.clone(), until, most).map_err(|_| Offline)?;
++            if matches!(r.status, 301 | 302 | 303 | 307 | 308) && let Some(to) = r.header("Location").and_then(|l| from.join(l).ok()).filter(web) { from = to; continue }
++            return Ok(Answer { status: r.status, kind: r.header("Content-Type").unwrap_or_default().to_ascii_lowercase(), from, body: r.body })
++        }
++        Err(Offline)
++    }
++}
++
++fn web(u: &Url) -> bool { matches!(u.scheme(), "http" | "https") }
++
++/// The page at `url`; with its `picture`, too, for a 书签.
++pub(super) fn read(url: &str, picture: bool) -> Result<Found, Offline> {
++    let at = Url::parse(url).map_err(|_| Offline)?;
++    let net = Web { home: near(&at), here: UreqHttp::pages(true), out: UreqHttp::pages(false) };
++    let a = net.get(&at, "text/html,application/xhtml+xml,*/*;q=0.8", None, 20, PAGE)?;
++    // (a page that refuses says so in a page of its own: nothing to name this one by)
++    let head = if (200..300).contains(&a.status) && (a.kind.is_empty() || a.kind.contains("html") || a.kind.contains("xml")) { web_link::read(&a.body, Some(&a.kind)) } else { Default::default() };
++    let base = head.base.as_deref().and_then(|b| a.from.join(b).ok()).unwrap_or_else(|| a.from.clone());
++    let all = |hrefs: &[String], most: usize| -> Vec<Url> { hrefs.iter().filter_map(|h| base.join(h).ok()).filter(web).take(most).collect() };
++    let mut icons = all(&head.icons, 3);
++    if let Ok(u) = a.from.join("/favicon.ico") && !icons.contains(&u) { icons.push(u) }
++    let images = if picture { all(&head.images, 2) } else { vec![] };
++    let fetch = |u: &Url, most: u64| net.get(u, IMAGE_ACCEPT, Some(&a.from), 15, most).ok().filter(|r| (200..300).contains(&r.status) && (r.body.len() as u64) < most).map(|r| r.body);
++    let (icon, picture) = std::thread::scope(|s| {
++        let icon = s.spawn(|| icons.iter().find_map(|u| kept(&fetch(u, ICON)?)));
++        let picture = images.iter().find_map(|u| shown(fetch(u, PICTURE)?));
++        (icon.join().ok().flatten(), picture)
++    });
++    Ok(Found { page: Page { url: url.into(), title: head.title, description: head.description, icon: icon.unwrap_or_default(), image: String::new() }, picture })
++}
++
++/// `bytes`, an icon in any format a site may have, as it is kept; None for what isn't one, or shows nothing.
++fn kept(bytes: &[u8]) -> Option<String> {
++    let drawn;
++    let bytes = if crate::pictures::is_svg(bytes) { drawn = crate::pictures::svg_to_png(bytes).ok()?; &drawn[..] } else { bytes };
++    let size = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
++    if size.0.max(size.1) > 4096 { return None }
++    let mut im = image::load_from_memory(bytes).ok()?;
++    if size.0.max(size.1) > SIDE { im = im.resize(SIDE, SIDE, image::imageops::FilterType::Lanczos3) }
++    let im = im.into_rgba8();
++    if im.pixels().all(|p| p.0[3] < 16) { return None }
++    let mut png = std::io::Cursor::new(Vec::new());
++    im.write_to(&mut png, image::ImageFormat::Png).ok()?;
++    Some(format!("{}{}", site_icon::HEAD, STANDARD.encode(png.into_inner())))
++}
++
++/// A picture as it is kept; None for what isn't one, or is too small to be the page's.
++fn shown(b: Vec<u8>) -> Option<(Vec<u8>, &'static str)> {
++    use image::ImageFormat::*;
++    let format = image::guess_format(&b).ok()?;
++    let ext = match format { Jpeg => "jpg", Png => "png", WebP => "webp", Gif => "gif", _ => return None };
++    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(&b), format).into_dimensions().ok()?;
++    if w.min(h) < 64 || w.max(h) > 16384 { return None }
++    // large ones are made smaller (not a moving one)
++    if format != Gif && (w.max(h) > LONG || b.len() > 600 << 10) && let Ok(im) = image::load_from_memory_with_format(&b, format) {
++        let mut out = std::io::Cursor::new(Vec::new());
++        let clear = im.color().has_alpha() && im.to_rgba8().pixels().any(|p| p.0[3] < 255);
++        let im = if w.max(h) > LONG { im.resize(LONG, LONG, image::imageops::FilterType::Triangle) } else { im };
++        let (done, ext) = if clear { (im.write_to(&mut out, Png), "png") } else { (im.to_rgb8().write_to(&mut out, Jpeg), "jpg") };
++        let out = out.into_inner();
++        if done.is_ok() && out.len() < b.len() { return Some((out, ext)) }
++    }
++    Some((b, ext))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::{Read, Write};
++
++    pub(super) fn picture(w: u32, h: u32, format: image::ImageFormat) -> Vec<u8> {
++        let mut b = std::io::Cursor::new(Vec::new());
++        image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 7) as u8, (y * 3) as u8, (x ^ y) as u8])).write_to(&mut b, format).unwrap();
++        b.into_inner()
++    }
++
++    /// A site answering each path with what `f` says: status, headers, body.
++    fn site(f: impl Fn(&str) -> (u16, &'static str, Vec<u8>) + Send + 'static) -> String {
++        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let url = format!("http://{}", l.local_addr().unwrap());
++        std::thread::spawn(move || for s in l.incoming() {
++            let mut s = s.unwrap();
++            let (mut head, mut b) = (vec![], [0u8; 1]);
++            while !head.ends_with(b"\r\n\r\n") { if s.read(&mut b).unwrap_or(0) == 0 { break } head.push(b[0]) }
++            let (status, more, body) = f(String::from_utf8_lossy(&head).split(' ').nth(1).unwrap_or("/"));
++            let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n{more}\r\n", body.len());
++            let _ = s.write_all(&body);
++        });
++        url
++    }
++
++    #[test]
++    fn a_page_is_read_with_its_icon_and_picture() {
++        let url = site(|p| match p {
++            "/go" => (302, "Location: /a/page\r\n", vec![]),
++            "/a/page" => (200, "Content-Type: text/html; charset=utf-8\r\n", "<title>标题</title><meta name=description content=说明><meta property=og:image content=p.png><link rel=icon sizes=64x64 href=/gone.png><link rel=icon href=i.png>".into()),
++            "/a/p.png" => (200, "", picture(1600, 400, image::ImageFormat::Png)),
++            "/a/i.png" => (200, "", picture(64, 64, image::ImageFormat::Png)),
++            _ => (404, "Content-Type: text/html\r\n", b"<title>Not here</title>".to_vec()),
++        });
++        let f = read(&format!("{url}/go"), true).unwrap();
++        assert_eq!((f.page.url, f.page.title, f.page.description), (format!("{url}/go"), "标题".to_string(), "说明".to_string()));
++        assert!(site_icon::of(&f.page.icon).is_some());
++        let (bytes, ext) = f.picture.unwrap();
++        let im = image::load_from_memory(&bytes).unwrap();
++        assert_eq!((im.width(), im.height(), ext), (1200, 300, "jpg"));
++        // for a mention the picture isn't asked for
++        assert!(read(&format!("{url}/a/page"), false).unwrap().picture.is_none());
++        // a page that isn't there names nothing
++        let f = read(&format!("{url}/nothing"), true).unwrap();
++        assert_eq!((f.page.title.as_str(), f.page.icon.as_str(), f.picture.is_none()), ("", "", true));
++    }
++
++    /// A page out there names an icon or sends one on: not to this computer or its network.
++    #[test]
++    fn a_page_out_there_reaches_nothing_in_here() {
++        let u = |s: &str| Url::parse(s).unwrap();
++        for s in ["http://127.0.0.1:80/", "http://127.1/", "http://2130706433/", "http://localhost/", "http://a.localhost./", "http://192.168.1.1/x", "http://10.0.0.1/", "http://172.20.0.1/", "http://169.254.169.254/", "http://100.64.0.1/", "http://0.0.0.0/", "http://[::1]/", "http://[fe80::1]/", "http://[fd00::1]/", "http://[::ffff:10.0.0.1]/", "http://router/", "http://nas.local/"] { assert!(near(&u(s)), "{s}"); }
++        for s in ["https://example.com/", "http://8.8.8.8/", "http://172.32.0.1/", "http://100.128.0.1/", "http://[2606:4700::1]/", "https://local.example.com/"] { assert!(!near(&u(s)), "{s}"); }
++        let url = site(|_| (200, "Content-Type: text/html\r\n", b"<title>in here</title>".to_vec()));
++        let net = |home| Web { home, here: UreqHttp::pages(true), out: UreqHttp::pages(false) };
++        assert!(net(false).get(&u(&url), "*/*", None, 5, PAGE).is_err());
++        assert!(net(true).get(&u(&url), "*/*", None, 5, PAGE).is_ok());
++        // round and round
++        let url = site(|_| (302, "Location: /\r\n", vec![]));
++        assert!(net(true).get(&u(&url), "*/*", None, 5, PAGE).is_err());
++    }
++
++    #[test]
++    fn a_page_that_cannot_be_reached_or_goes_on_for_ever() {
++        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
++        assert_eq!(read(&format!("http://127.0.0.1:{free}/"), false).unwrap_err(), Offline);
++        assert!(read("not an address", false).is_err());
++        let url = site(|p| if p == "/" { (200, "Content-Type: text/html\r\n", [b"<title>Long</title>".to_vec(), vec![b' '; 5 << 20]].concat()) } else { (404, "", vec![]) });
++        assert_eq!(read(&url, false).unwrap().page.title, "Long");
++    }
++
++    #[test]
++    fn an_icon_is_kept_small_and_drawn() {
++        let bytes = |im: image::RgbaImage| { let mut b = std::io::Cursor::new(Vec::new()); im.write_to(&mut b, image::ImageFormat::Png).unwrap(); b.into_inner() };
++        let big = kept(&bytes(image::RgbaImage::from_pixel(180, 90, image::Rgba([10, 20, 200, 255])))).unwrap();
++        let im = site_icon::of(&big).unwrap();
++        assert_eq!((im.size(0).width.0, im.size(0).height.0), (32, 16));
++        assert_eq!(im.as_bytes(0).unwrap()[..4], [200, 20, 10, 255], "BGRA");
++        let small = kept(&bytes(image::RgbaImage::from_pixel(16, 16, image::Rgba([1, 2, 3, 255])))).unwrap();
++        assert_eq!(site_icon::of(&small).unwrap().size(0).width.0, 16);
++        assert_eq!(kept(&bytes(image::RgbaImage::new(32, 32))), None, "nothing to see");
++        assert_eq!(kept(b"<!doctype html><title>404</title>"), None);
++        assert!(kept(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" width="10" height="10"><rect width="10" height="10" fill="#f00"/></svg>"##).is_some());
++        for s in ["", "https://e.com/a.png", "data:image/png;base64,AA==", "data:image/png;base64,%%"] { assert!(site_icon::of(s).is_none(), "{s}"); }
++    }
++
++    #[test]
++    fn only_a_real_picture_is_kept() {
++        assert!(shown(b"<html>".to_vec()).is_none());
++        assert!(shown(picture(40, 40, image::ImageFormat::Png)).is_none(), "an icon or a counter");
++        let small = picture(300, 200, image::ImageFormat::Jpeg);
++        assert_eq!(shown(small.clone()), Some((small, "jpg")), "as it came");
++    }
++
++    /// What the sites people paste say of themselves: `cargo test … live_pages -- --ignored --nocapture`.
++    #[test]
++    #[ignore = "asks real sites"]
++    fn live_pages() {
++        let urls = std::env::var("PAGES").unwrap_or_else(|_| "https://github.com/s1dashu/quiet-md".into());
++        std::thread::scope(|s| for u in urls.split_whitespace() {
++            s.spawn(move || {
++                let t = std::time::Instant::now();
++                match read(u, true) {
++                    Ok(f) => println!("{u}\n   {:.1}s  {:?}\n   {:?}\n   icon {} B, picture {:?}", t.elapsed().as_secs_f32(), f.page.name(), f.page.description.chars().take(60).collect::<String>(), f.page.icon.len(), f.picture.map(|(b, e)| (b.len(), e))),
++                    Err(_) => println!("{u}\n   {:.1}s  OFFLINE", t.elapsed().as_secs_f32()),
++                }
++            });
++        });
++    }
++}
+diff --git a/src/editor/web_link/mod.rs b/src/editor/web_link/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..25bd2278173d04601674d4375dfd96ce94b570f1
+--- /dev/null
++++ b/src/editor/web_link/mod.rs
+@@ -0,0 +1,195 @@
++//! A web page's link shown as its 提及 (the site's icon and the page's title, among the words) or its 书签 (a card of
++//! its own), and back (`fdl_core::web_link`: how each is kept). The choice comes with a paste (paste_ask.rs), from a
++//! link's 更多, a 提及's card and a 书签's block menu. The page is asked what it is only then; the link stays, with a
++//! word beside it, until it has answered.
++#[cfg(not(any(mobile, target_family = "wasm")))]
++mod client;
++
++use super::{core::Pos, overlays::{Probe, at}, paste_ask::Kind, render::{Env, R, block_rtl, outer_ring}, view::{Editor, Menu}};
++use crate::design::{ButtonGroupSeparator, MenuItem, Spinner, Toggle, Toolbar, color, shadow, toolbar::{toolbar_layout, w as tw}};
++use crate::editor_theme::Theme;
++use crate::editor_ui::{TipExt as _, icon};
++use crate::l10n::tr;
++use crate::model::{Block, BlockId};
++use crate::rich_text::site_icon;
++use fdl_core::web_link::{self, Page};
++use gpui::{prelude::FluentBuilder, *};
++
++/// A 书签's corners, as a post's.
++const RADIUS: f32 = 12.;
++const ICON: f32 = 16.;
++/// The picture's width at most, and the card's least with room for one.
++const PICTURE_W: f32 = 200.;
++const ROOM: f32 = 380.;
++
++/// The links whose pages are being read.
++#[derive(Default)]
++pub struct Pages(Vec<(BlockId, String, Kind)>);
++
++/// The 提及's or 书签's icon for `data`, the site's own or a globe.
++fn site(data: &str) -> AnyElement {
++    match site_icon::of(data) {
++        Some(im) => img(im).size(px(ICON)).flex_none().rounded(px(3.)).object_fit(ObjectFit::Contain).into_any_element(),
++        None => icon("globe", ICON, Theme::icon()).into_any_element(),
++    }
++}
++
++#[cfg(not(any(mobile, target_family = "wasm")))]
++impl Editor {
++    /// The link `url` in `block` (the one at byte `at`) as `kind`, once its page has said what it is.
++    pub(super) fn read_page(&mut self, kind: Kind, block: BlockId, at: usize, url: &str, window: &mut Window, cx: &mut Context<Self>) {
++        window.focus(&self.focus, cx);
++        if self.pages.0.iter().any(|p| p.0 == block && p.1 == url) { return }
++        self.pages.0.push((block, url.into(), kind));
++        cx.notify();
++        let url = url.to_string();
++        cx.spawn_in(window, async move |this, cx| {
++            let address = url.clone();
++            let mut got = Some(cx.background_spawn(async move { client::read(&address, kind == Kind::Bookmark) }).await);
++            loop {
++                let Ok(()) = this.update_in(cx, |e, window, cx| {
++                    // (not in the middle of a word the input method is composing)
++                    if e.marked.is_some() { return }
++                    e.pages.0.retain(|p| !(p.0 == block && p.1 == url));
++                    cx.notify();
++                    match got.take() {
++                        Some(Ok(f)) if !e.read_only => e.put_page(kind, block, at, f, window, cx),
++                        Some(Err(_)) => e.toast_kind(crate::editor_ui::ToastKind::Error, tr("打不开这个网页，内容没有变", "The page couldn’t be opened. Nothing was changed."), cx),
++                        _ => {}
++                    }
++                }) else { return };
++                if got.is_none() { return }
++                cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
++            }
++        }).detach();
++    }
++
++    fn put_page(&mut self, kind: Kind, block: BlockId, at: usize, found: client::Found, window: &mut Window, cx: &mut Context<Self>) {
++        let mut page = found.page;
++        if !self.core.has_link(block, &page.url) { return }
++        let done = if kind == Kind::Bookmark {
++            if let Some((bytes, ext)) = &found.picture {
++                let name = web_link::host(&page.url).map(|h| h.replace(':', "-"));
++                page.image = crate::pictures::store_image_in(&self.files_dir(cx), bytes, ext, name.as_deref()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
++            }
++            self.core.link_to_bookmark(block, &page).is_some()
++        } else { self.core.link_to_mention(block, at, &page, self.markdown) };
++        if done { self.changed_preserving_viewport(window, cx) }
++    }
++}
++
++impl Editor {
++    /// 正在读取网页… after each link whose page is being read.
++    pub(super) fn page_hints(&self) -> Vec<AnyElement> {
++        self.pages.0.iter().filter_map(|(id, url, _)| self.loading_hint(*id, url, tr("正在读取网页…", "Reading the page…"))).collect()
++    }
++
++    /// `says` and a spinner after the line of `id`, while it has the link `url`.
++    pub(super) fn loading_hint(&self, id: BlockId, url: &str, says: &'static str) -> Option<AnyElement> {
++        let vp = self.list.viewport_bounds();
++        if !self.core.has_link(id, url) { return None }
++        let (p, lh) = self.point_of(Pos::new(id, self.core.text_of(id)?.len()))?;
++        if p.y < vp.top() || p.y + lh > vp.bottom() { return None }
++        let hint = div().h(lh).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(color::muted_foreground()).whitespace_nowrap().child(Spinner::new(12.)).child(says);
++        // (a link filling its line: under its end)
++        let under = vp.right() - p.x < px(140.);
++        Some(if under { at(self.rel(point(vp.right() - px(8.), p.y + lh)), Anchor::TopRight, hint.px(px(6.)).rounded(px(4.)).bg(color::background())) }
++            else { at(self.rel(point(p.x + px(10.), p.y)), Anchor::TopLeft, hint) })
++    }
++
++    fn copy_address(&mut self, url: &str, cx: &mut Context<Self>) {
++        crate::clipboard::write_text(url.to_string(), cx);
++        self.toast(tr("链接已复制", "Link copied"), cx);
++    }
++
++    /// The 提及 at `p` as the plain link, or (`bookmark`) as its page's 书签, once the page has answered.
++    fn change_mention(&mut self, p: Pos, bookmark: bool, window: &mut Window, cx: &mut Context<Self>) {
++        self.hide_button_card(cx);
++        let Some(page) = self.core.web_mention_at(p) else { return };
++        if bookmark { return self.turn_link(Kind::Bookmark, p.block, p.offset, &page.url, window, cx) }
++        window.focus(&self.focus, cx);
++        if self.core.mention_to_link(p).is_some() { self.changed_preserving_viewport(window, cx) }
++    }
++
++    /// The card of the 提及 at `p`, as an @文档's: URL · 提及 · 书签, and 复制链接.
++    pub(super) fn web_mention_card(&self, p: Pos, page: Page, cx: &mut Context<Self>) -> Option<AnyElement> {
++        let r = self.probed(Probe::Button(p))?;
++        let act = |f: Box<dyn Fn(&mut Editor, &mut Window, &mut Context<Editor>)>| cx.listener(move |e, _: &MouseDownEvent, w, cx| { cx.stop_propagation(); w.prevent_default(); f(e, w, cx) });
++        let tool = |key: &'static str, glyph: &'static str, tip: &'static str| Toggle::tool(key).editor_icon(glyph).tip_above(tip, None);
++        let card = Kind::Bookmark.fits(self, p.block);
++        let mut widths = vec![tw::TOGGLE; 2 + card as usize];
++        let bar = Toolbar::new("web-mention-card")
++            .child(tool("wm-link", "link", "URL").on_mouse_down(MouseButton::Left, act(Box::new(move |e, w, cx| e.change_mention(p, false, w, cx)))))
++            .child(tool("wm-mention", "view-text", tr("提及", "Mention")).pressed(true))
++            .when(card, |b| b.child(tool("wm-bookmark", "view-card", tr("书签", "Bookmark")).on_mouse_down(MouseButton::Left, act(Box::new(move |e, w, cx| e.change_mention(p, true, w, cx))))))
++            .child(ButtonGroupSeparator::new())
++            .child(tool("wm-copy", "copy", tr("复制链接", "Copy link")).on_mouse_down(MouseButton::Left, act(Box::new(move |e, _, cx| { e.hide_button_card(cx); e.copy_address(&page.url, cx) }))))
++            .on_hover(cx.listener(|e, h: &bool, _, cx| { e.btn.card_over = *h; e.sync_button_card(cx); }))
++            .on_mouse_down(MouseButton::Left, |_, window, cx| { cx.stop_propagation(); window.prevent_default(); });
++        widths.extend([tw::SEPARATOR, tw::TOGGLE]);
++        let (_, w) = toolbar_layout(&widths);
++        Some(at(self.rel(point(r.center().x - px(w / 2.), r.top() - px(4.))), Anchor::BottomLeft, bar))
++    }
++
++    /// A 书签's own rows in its block menu: 转为 URL · 转为提及 · 复制链接.
++    pub(super) fn bookmark_rows(&self, b: &Block, cx: &mut Context<Self>) -> Vec<MenuItem> {
++        let Some(page) = web_link::bookmarked(&b.kind) else { return vec![] };
++        let id = b.id;
++        let turn = |key: &'static str, glyph: &'static str, label: &'static str, mention: bool| MenuItem::new(key).editor_icon(glyph).label(label).on_mouse_down(MouseButton::Left, cx.listener(move |e, _: &MouseDownEvent, window, cx| {
++            cx.stop_propagation();
++            e.menu = None;
++            if e.core.bookmark_to_words(id, mention) { e.changed_preserving_viewport(window, cx) }
++        }));
++        vec![
++            turn("bm-to-url", "link", tr("转为 URL", "Turn into URL"), false),
++            turn("bm-to-mention", "view-text", tr("转为提及", "Turn into mention"), true),
++            MenuItem::new("bm-copy-url").editor_icon("copy").label(tr("复制链接", "Copy link")).on_mouse_down(MouseButton::Left, cx.listener(move |e, _: &MouseDownEvent, _, cx| {
++                cx.stop_propagation();
++                e.menu = None;
++                e.core.clear_block_sel();
++                e.copy_address(&page.url, cx);
++                cx.notify();
++            })),
++        ]
++    }
++}
++
++impl R<'_> {
++    /// 书签: the page's title, two lines of what it says, its address, and its picture at the end. A click opens it.
++    pub(super) fn bookmark_card(&self, b: &Block, page: Page, env: Env, cx: &mut Context<Editor>) -> AnyElement {
++        let id = b.id;
++        let rtl = block_rtl(&Block::text(&page.title));
++        let menu_on = matches!(&self.ed.menu, Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) if *block == id);
++        let selected = !menu_on && self.selected.contains(&id);
++        let width = if env.width > 0. { env.width } else if env.cell { 0. } else { self.ed.content_width() };
++        let picture = (width >= ROOM).then(|| self.ed.img.local(&page.image)).flatten().filter(|_| !page.image.is_empty());
++        let words = div().flex_1().min_w_0().px(px(16.)).py(px(12.)).flex().flex_col().gap(px(2.)).when(rtl, |d| d.items_end())
++            // (a page that said nothing of itself: its address, once)
++            .when(!page.title.is_empty(), |d| d.child(div().max_w_full().truncate().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text()).child(page.title.clone())))
++            .when(!page.description.is_empty(), |d| d.child(div().text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).line_clamp(2).text_ellipsis().child(page.description.clone())))
++            .child(div().flex_1())
++            .child(div().when(!page.title.is_empty(), |d| d.pt(px(4.))).max_w_full().flex().items_center().gap(px(6.)).child(site(&page.icon))
++                .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(16.)).text_color(Theme::text_caption()).child(web_link::short(&page.url).to_string())));
++        let url = page.url;
++        div().id(("bookmark", id.0)).relative().w_full().flex().when(rtl, |d| d.flex_row_reverse()).rounded(px(RADIUS)).when(picture.is_some(), |d| d.min_h(px(104.)))
++            // (the page's tint of a selected block shows through)
++            .when(!menu_on && !self.selected.contains(&id), |d| d.bg(color::background()).shadow(shadow::frame()))
++            .child(words)
++            .when_some(picture, |d, p| d.child(div().flex_none().relative().w(px((width * 0.3).min(PICTURE_W)))
++                .child(crate::pictures::picture(&p, 1.5 * PICTURE_W).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)
++                    .map(|i| if rtl { i.rounded_l(px(RADIUS)) } else { i.rounded_r(px(RADIUS)) }))))
++            .when(selected, |d| d.child(div().absolute().inset_0().rounded(px(RADIUS)).border_1().border_color(Theme::primary_500())))
++            .when(menu_on, |d| d.child(outer_ring(Theme::code_hover_ring()).rounded(px(RADIUS + 2.))))
++            .when(!self.ghost, |d| d.cursor_pointer()
++                .on_mouse_down(MouseButton::Left, cx.listener(|e, ev: &MouseDownEvent, _, cx| {
++                    // (⇧ goes on with a selection)
++                    if ev.modifiers.shift { return }
++                    cx.stop_propagation();
++                    (e.menu, e.slash, e.videos.on) = (None, None, None);
++                    e.stop_asking();
++                    cx.notify();
++                }))
++                .on_click(move |ev, _, cx| if !ev.modifiers().shift { super::web_video::open_page(&url, cx) }))
++            .into_any_element()
++    }
++}
+diff --git a/src/editor/x_post/mod.rs b/src/editor/x_post/mod.rs
+index 06a43c8517bcdb0f19468685e651e87f507dc101..331c023d6e2229eec262e0ba8ec9546f69e24737 100644
+--- a/src/editor/x_post/mod.rs
++++ b/src/editor/x_post/mod.rs
+@@ -3,8 +3,8 @@
+ //! meanwhile; the link gone by then, nothing is put in. A note closed meanwhile takes its post when next open.
+ mod client;
+ 
+-use super::{core::{EditKind, Pos}, overlays::at, view::Editor};
+-use crate::design::{Spinner, Toast, ToastTone, color};
++use super::{core::{EditKind, Pos}, view::Editor};
++use crate::design::{Toast, ToastTone};
+ use crate::l10n::tr;
+ use crate::model::{Block, BlockId, BlockKind, Marks, RichText};
+ use client::{Fail, Place, Saved};
+@@ -91,18 +91,7 @@ impl Editor {
+ 
+     /// 正在保存帖子… after each link whose post is on its way.
+     pub(super) fn post_hints(&self) -> Vec<AnyElement> {
+-        let vp = self.list.viewport_bounds();
+-        self.posts.0.iter().filter_map(|(id, url)| {
+-            if !self.core.has_link(*id, url) { return None }
+-            let (p, lh) = self.point_of(Pos::new(*id, self.core.text_of(*id)?.len()))?;
+-            if p.y < vp.top() || p.y + lh > vp.bottom() { return None }
+-            let hint = div().h(lh).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(color::muted_foreground()).whitespace_nowrap()
+-                .child(Spinner::new(12.)).child(tr("正在保存帖子…", "Saving the post…"));
+-            // (a link filling its line: under its end)
+-            let under = vp.right() - p.x < px(140.);
+-            Some(if under { at(self.rel(point(vp.right() - px(8.), p.y + lh)), Anchor::TopRight, hint.px(px(6.)).rounded(px(4.)).bg(color::background())) }
+-                else { at(self.rel(point(p.x + px(10.), p.y)), Anchor::TopLeft, hint) })
+-        }).collect()
++        self.posts.0.iter().filter_map(|(id, url)| self.loading_hint(*id, url, tr("正在保存帖子…", "Saving the post…"))).collect()
+     }
+ }
+ 
+diff --git a/src/folder_page.rs b/src/folder_page.rs
+index 342910dcb7a23a4454e3ce86644a31b13aa9ad39..f918957c0ceaec75c1cce210046b1d479a7d78d7 100644
+--- a/src/folder_page.rs
++++ b/src/folder_page.rs
+@@ -230,7 +230,7 @@ pub(crate) fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, d
+                 }
+                 kind
+             }
+-            BlockKind::Raw { tag, .. } => BlockKind::Raw { tag: tag.clone(), xml: String::new() },
++            BlockKind::Raw { tag, .. } if tag != "bookmark" => BlockKind::Raw { tag: tag.clone(), xml: String::new() },
+             // A 画板's pictures, found in the card's top-level folder now: drawn later, they were
+             // looked for in the one in front (`active_dir`) and stayed placeholders.
+             BlockKind::Board(bd) if bd.files.values().any(|f| f.path.is_some()) => {
+@@ -258,12 +258,13 @@ pub(crate) fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, d
+                 crate::model::InlineKind::Reminder(reminder) => crate::editor::reminder::reminder_label(reminder, " "),
+                 crate::model::InlineKind::DocLink(doc) => display_title(&doc.title).to_string(),
+                 crate::model::InlineKind::Footnote(id) => format!("[{id}]"),
+-                crate::model::InlineKind::Other { tag } => tag.clone(),
++                crate::model::InlineKind::Other { tag } => fdl_core::web_link::mentioned(inline).map_or_else(|| tag.clone(), |p| p.name().to_string()),
+             }).map(|label| label.chars().take(160).collect::<String>());
+             if let Some(inline) = &marks.inline { match &inline.kind {
+                 crate::model::InlineKind::Equation(_) => {},
+                 crate::model::InlineKind::Button(_) => marks.bold = true,
+                 crate::model::InlineKind::DocLink(_) | crate::model::InlineKind::File(_) => marks.link = Some(String::new()),
++                crate::model::InlineKind::Other { .. } if fdl_core::web_link::mentioned(inline).is_some() => marks.link = Some(String::new()),
+                 _ => {},
+             } }
+             marks.inline = None;
+@@ -455,6 +456,9 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, ink: Option<Hsla>, quot
+         // a 数据库: its grid as it shows, cut at the tallest card
+         BlockKind::DataTable(_) => return node.children(th.grids.get(&b.id).map(|g| g.element(s, GRID_ROOM))).into_any_element(),
+         BlockKind::Raw { tag, .. } if tag == "iframe" => return node.h(px(160. * s)).rounded(px(8. * s)).bg(Theme::bg_overlay()).flex().items_center().justify_center().child(icon("circle-play", 32. * s, Theme::icon())).into_any_element(),
++        BlockKind::Raw { .. } if let Some(p) = fdl_core::web_link::bookmarked(&b.kind) => return node.px(px(16. * s)).py(px(12. * s)).flex().flex_col().gap(px(2. * s)).rounded(px(12. * s)).border(px(s)).border_color(Theme::line_border()).bg(Theme::bg_body())
++            .when(!p.title.is_empty(), |d| d.child(div().truncate().font_weight(FontWeight::MEDIUM).text_size(px(14. * s)).line_height(px(20. * s)).child(p.title.clone())))
++            .child(div().truncate().text_color(Theme::text_caption()).text_size(px(12. * s)).line_height(px(18. * s)).child(fdl_core::web_link::short(&p.url).to_string())).into_any_element(),
+         BlockKind::Raw { tag, .. } => return node.p(px(8. * s)).rounded(px(8. * s)).bg(Theme::bg_overlay()).text_color(Theme::text_caption()).child(crate::localized_format!("<{tag}> 已保留的内容", "<{tag}> Preserved content")).into_any_element(),
+         _ => {}
+     }
+diff --git a/src/html.rs b/src/html.rs
+index 2ef0beff416b80c70cf7e39be85b8edd19d5e74e..3b06d6ef6137a61fb793b137b0d667333f8e4171 100644
+--- a/src/html.rs
++++ b/src/html.rs
+@@ -81,6 +81,10 @@ th { background: $th.bg|transparent:#f8f8f8$; }
+ .countdown span b { min-width: 40px; padding: 0 6px; height: 52px; line-height: 52px; border-radius: 8px; background: var(--cd); color: #fff; font-size: 26px; text-align: center; }
+ .countdown span i { margin-top: 4px; font-style: normal; font-size: 13px; line-height: 20px; }
+ .countdown .sep { width: 16px; height: 54px; line-height: 46px; font-size: 28px; text-align: center; }
++.bookmark { display: flex; margin: $p.gap:13px$ 0; border: 1px solid #e3e3e5; border-radius: 12px; overflow: hidden; color: inherit; text-decoration: none; break-inside: avoid; }
++.bookmark .words { flex: 1; min-width: 0; padding: 12px 16px; display: flex; flex-direction: column; gap: 2px; font-size: 12px; line-height: 18px; color: #737477; }
++.bookmark b { font-size: 14px; line-height: 20px; font-weight: 500; color: #1f2329; }
++.bookmark img { width: 30%; max-width: 200px; object-fit: cover; }
+ .raw { margin: $p.gap:13px$ 0; padding: 8px 12px; background: #f7f7f7; border-radius: 5px; color: #737477; font-size: 13px; }
+ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.875em; background: $code.bg|transparent:#f8f8f8$; border: 1px solid $code.border|transparent:#e2e3e3$; border-radius: $code.radius:3px$; padding: 0 $code.pad:3.5px$; }
+ a { color: $a.color|inherit:#0f5492$; text-decoration: $a.underline:underline$; text-underline-offset: 2px; }
+@@ -520,6 +524,14 @@ impl Writer<'_> {
+                 }
+                 out.push_str("</div>");
+             }
++            BlockKind::Raw { .. } if let Some(p) = fdl_core::web_link::bookmarked(&b.kind) => {
++                let _ = write!(out, "<a class=\"bookmark\" href=\"{}\"><span class=\"words\">", esc(&p.url));
++                if !p.title.is_empty() { let _ = write!(out, "<b>{}</b>", esc(&p.title)); }
++                if !p.description.is_empty() { let _ = write!(out, "<span>{}</span>", esc(&p.description)); }
++                let _ = write!(out, "<small>{}</small></span>", esc(fdl_core::web_link::short(&p.url)));
++                if !p.image.is_empty() && let Some(uri) = self.pictures.get(&p.image) { let _ = write!(out, "<img src=\"{}\" alt=\"\">", esc(&uri)); }
++                out.push_str("</a>");
++            }
+             BlockKind::Raw { xml, .. } => match crate::docxml::raw_summary(xml) {
+                 (text, Some(link)) if crate::paste::link_ok(&link) => {
+                     let label = if text.is_empty() { &link } else { &text };
+@@ -694,7 +706,7 @@ fn inline(t: &RichText, theme_style: &crate::themes::Style) -> String {
+                 Some(src) => s.chars().map(|_| math(src)).collect(),
+                 None => {
+                     let (text, link) = crate::docxml::raw_summary(&obj.xml);
+-                    let x = match link.filter(|l| matches!(obj.kind, InlineKind::Button(_)) && crate::paste::link_ok(l)) {
++                    let x = match link.filter(|l| obj.is_link() && crate::paste::link_ok(l)) {
+                         Some(l) => format!("<a href=\"{}\">{}</a>", esc(&l), esc(&text)),
+                         None => esc(&text),
+                     };
+@@ -817,6 +829,17 @@ mod tests {
+         assert!(!h.contains("<img src=x"), "{h}");
+     }
+ 
++    /// A 书签 prints as its card, a 提及 as a link of its title; neither for an address that isn't the web's.
++    #[test]
++    fn web_pages_print_as_cards_and_links() {
++        let html = |x: &str| to_html(&crate::docxml::parse(x).unwrap(), &Options { sub_pages: &[], style: crate::themes::active() });
++        let h = html("<bookmark href=\"https://e.com/a?b=1&amp;c\" title=\"标题 &lt;b&gt;\" description=\"说明\" icon=\"data:image/png;base64,AA==\"/><p>看 <a type=\"url-preview\" href=\"https://e.com/\">网页</a></p>");
++        assert!(h.contains("<a class=\"bookmark\" href=\"https://e.com/a?b=1&amp;c\"><span class=\"words\"><b>标题 &lt;b&gt;</b><span>说明</span><small>e.com/a?b=1&amp;c</small></span></a>"), "{h}");
++        assert!(h.contains("<a href=\"https://e.com/\">网页</a>"), "{h}");
++        let h = html("<bookmark href=\"javascript:alert(1)\" title=\"t\"/><p><a type=\"url-preview\" href=\"javascript:alert(1)\">x</a></p>");
++        assert!(!h.contains("href=\"javascript"), "{h}");
++    }
++
+     #[test]
+     fn exports_reject_active_data_and_unsafe_links() {
+         assert!(data_uri("data:text/html;base64,PHNjcmlwdD4=").is_none());
+diff --git a/src/l10n/strings/mod.rs b/src/l10n/strings/mod.rs
+index 891d3f98a2dffb1854c9692156d82c0c164daf80..ec1bc507504b6306e6e7e1b13a9716611df55ce0 100644
+--- a/src/l10n/strings/mod.rs
++++ b/src/l10n/strings/mod.rs
+@@ -16,6 +16,7 @@ mod core;
+ mod common;
+ mod unsplash;
+ mod web_video;
++mod web_link;
+ mod x_post;
+ 
+ /// A Chinese key and its translations in [`LANGS`]'s order, "" where there is none yet.
+@@ -25,7 +26,7 @@ pub type Row = (&'static str, [&'static str; 8]);
+ pub const LANGS: [&str; 8] = ["zh-TW", "ja", "ko", "fr", "es", "ar", "tr", "vi"];
+ /// Every feature's strings, in this order. A text two templates fit (`refill_any` takes the first:
+ /// `{} 项`, `这 {} 项`) has them both in `common`, in the order the tables always had them.
+-pub const ALL: [&[Row]; 15] = [common::STRINGS, shell::STRINGS, folders::STRINGS, editor::STRINGS, table::STRINGS, board::STRINGS, sync::STRINGS, files::STRINGS, mobile_web::STRINGS, agent::STRINGS, design::STRINGS, core::STRINGS, unsplash::STRINGS, web_video::STRINGS, x_post::STRINGS];
++pub const ALL: [&[Row]; 16] = [common::STRINGS, shell::STRINGS, folders::STRINGS, editor::STRINGS, table::STRINGS, board::STRINGS, sync::STRINGS, files::STRINGS, mobile_web::STRINGS, agent::STRINGS, design::STRINGS, core::STRINGS, unsplash::STRINGS, web_video::STRINGS, x_post::STRINGS, web_link::STRINGS];
+ 
+ /// The strings of the language at `i` in [`LANGS`].
+ pub fn of(i: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
+diff --git a/src/l10n/strings/web_link.rs b/src/l10n/strings/web_link.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c7ed05347a244988d1e82747b442827104a4ea5
+--- /dev/null
++++ b/src/l10n/strings/web_link.rs
+@@ -0,0 +1,15 @@
++//! 提及 and 书签: the Chinese key, then 繁體中文, 日本語, 한국어, Français, Español, العربية, Türkçe, Tiếng Việt.
++pub(super) const STRINGS: &[super::Row] = &[
++    ("粘贴为", ["貼上為", "貼り付け形式", "붙여넣기 형식", "Coller comme", "Pegar como", "لصق كـ", "Farklı yapıştır", "Dán dưới dạng"]),
++    ("视频", ["影片", "動画", "동영상", "Vidéo", "Vídeo", "فيديو", "Video", "Video"]),
++    ("帖子", ["貼文", "ポスト", "게시물", "Post", "Publicación", "منشور", "Gönderi", "Bài đăng"]),
++    ("提及", ["提及", "メンション", "멘션", "Mention", "Mención", "إشارة", "Bahsetme", "Đề cập"]),
++    ("书签", ["書籤", "ブックマーク", "북마크", "Signet", "Marcador", "إشارة مرجعية", "Yer imi", "Dấu trang"]),
++    ("网页标题", ["網頁標題", "ページのタイトル", "페이지 제목", "Titre de la page", "Título de la página", "عنوان الصفحة", "Sayfa başlığı", "Tiêu đề trang"]),
++    ("显示网页标题", ["顯示網頁標題", "ページのタイトルを表示", "페이지 제목 표시", "Afficher le titre de la page", "Mostrar el título de la página", "عرض عنوان الصفحة", "Sayfa başlığını göster", "Hiện tiêu đề trang"]),
++    ("转为提及", ["轉為提及", "メンションに変換", "멘션으로 전환", "Convertir en mention", "Convertir en mención", "تحويل إلى إشارة", "Bahsetmeye dönüştür", "Chuyển thành đề cập"]),
++    ("转为书签", ["轉為書籤", "ブックマークに変換", "북마크로 전환", "Convertir en signet", "Convertir en marcador", "تحويل إلى إشارة مرجعية", "Yer imine dönüştür", "Chuyển thành dấu trang"]),
++    ("转为 URL", ["轉為 URL", "URL に変換", "URL로 전환", "Convertir en URL", "Convertir en URL", "تحويل إلى URL", "URL’ye dönüştür", "Chuyển thành URL"]),
++    ("正在读取网页…", ["正在讀取網頁…", "ページを読み込んでいます…", "페이지를 읽는 중…", "Lecture de la page…", "Leyendo la página…", "جارٍ قراءة الصفحة…", "Sayfa okunuyor…", "Đang đọc trang…"]),
++    ("打不开这个网页，内容没有变", ["打不開這個網頁，內容沒有變", "ページを開けませんでした。内容はそのままです。", "페이지를 열 수 없습니다. 내용은 그대로입니다.", "La page n’a pas pu être ouverte. Rien n’a changé.", "No se pudo abrir la página. No ha cambiado nada.", "تعذّر فتح الصفحة. لم يتغيّر شيء.", "Sayfa açılamadı. Hiçbir şey değişmedi.", "Không mở được trang. Không có gì thay đổi."]),
++];
+diff --git a/src/l10n/strings/web_video.rs b/src/l10n/strings/web_video.rs
+index 621f261334f8338ca98f0715bede2193f37b1913..788f824011104b1da5501da22203d33fc0ccf647 100644
+--- a/src/l10n/strings/web_video.rs
++++ b/src/l10n/strings/web_video.rs
+@@ -4,6 +4,4 @@ pub(super) const STRINGS: &[super::Row] = &[
+     ("转为视频", ["轉為影片", "動画として表示", "동영상으로 보기", "Afficher la vidéo", "Mostrar como vídeo", "عرض كفيديو", "Video olarak göster", "Hiện dưới dạng video"]),
+     ("支持 YouTube、哔哩哔哩、腾讯视频和 Vimeo 的视频链接", ["支援 YouTube、嗶哩嗶哩、騰訊視頻和 Vimeo 的影片連結", "YouTube、Bilibili、Tencent Video、Vimeo の動画リンクに対応しています", "YouTube, Bilibili, Tencent Video, Vimeo 동영상 링크를 지원합니다", "Accepte les liens vidéo de YouTube, Bilibili, Tencent Video et Vimeo", "Admite enlaces de vídeo de YouTube, Bilibili, Tencent Video y Vimeo", "يدعم روابط الفيديو من YouTube وBilibili وTencent Video وVimeo", "YouTube, Bilibili, Tencent Video ve Vimeo video bağlantılarını destekler", "Hỗ trợ liên kết video từ YouTube, Bilibili, Tencent Video và Vimeo"]),
+     ("视频加载失败，点击重试", ["影片載入失敗，點一下重試", "動画を読み込めませんでした。クリックで再試行します。", "동영상을 불러오지 못했습니다. 클릭하여 다시 시도하세요.", "La vidéo n’a pas pu être chargée. Cliquez pour réessayer.", "No se pudo cargar el vídeo. Haz clic para reintentar.", "تعذّر تحميل الفيديو. انقر للمحاولة مجددًا.", "Video yüklenemedi. Yeniden denemek için tıklayın.", "Không tải được video. Nhấp để thử lại."]),
+-    ("保留链接", ["保留連結", "リンクのままにする", "링크로 두기", "Garder le lien", "Mantener el enlace", "الإبقاء على الرابط", "Bağlantı olarak bırak", "Giữ liên kết"]),
+-    ("显示为视频", ["顯示為影片", "動画として表示", "동영상으로 보기", "Afficher la vidéo", "Mostrar como vídeo", "عرض كفيديو", "Video olarak göster", "Hiện dưới dạng video"]),
+ ];
+diff --git a/src/l10n/strings/x_post.rs b/src/l10n/strings/x_post.rs
+index f0b5e5562fa7cb2a46723cd7740add2fdbf76d32..effc2f4c8c04cba59d6672f7f0b11d1a11d55620 100644
+--- a/src/l10n/strings/x_post.rs
++++ b/src/l10n/strings/x_post.rs
+@@ -1,7 +1,6 @@
+ //! X 帖子: the Chinese key, then 繁體中文, 日本語, 한국어, Français, Español, العربية, Türkçe, Tiếng Việt.
+ pub(super) const STRINGS: &[super::Row] = &[
+     ("X 帖子", ["X 貼文", "X のポスト", "X 게시물", "Post X", "Publicación de X", "منشور X", "X gönderisi", "Bài đăng X"]),
+-    ("保存为帖子", ["儲存為貼文", "ポストを保存", "게시물 저장", "Enregistrer le post", "Guardar la publicación", "حفظ المنشور", "Gönderiyi kaydet", "Lưu bài đăng"]),
+     ("转为帖子", ["轉為貼文", "ポストを保存", "게시물 저장", "Enregistrer le post", "Guardar la publicación", "حفظ المنشور", "Gönderiyi kaydet", "Lưu bài đăng"]),
+     ("请输入 X 上一条帖子的链接", ["請輸入 X 上一則貼文的連結", "X のポストのリンクを入力してください", "X 게시물의 링크를 입력하세요", "Saisissez le lien d’un post sur X", "Introduce el enlace de una publicación de X", "أدخل رابط منشور على X", "X’teki bir gönderinin bağlantısını girin", "Nhập liên kết của một bài đăng trên X"]),
+     ("正在保存帖子…", ["正在儲存貼文…", "ポストを保存しています…", "게시물을 저장하는 중…", "Enregistrement du post…", "Guardando la publicación…", "جارٍ حفظ المنشور…", "Gönderi kaydediliyor…", "Đang lưu bài đăng…"]),
+diff --git a/src/rich_text/mod.rs b/src/rich_text/mod.rs
+index 1f9c9d1ea695732579fafcf79312089b703cfdf3..23599b07069425d9314b41bbc6d7756370d50df9 100644
+--- a/src/rich_text/mod.rs
++++ b/src/rich_text/mod.rs
+@@ -8,4 +8,5 @@ pub mod edit_menu;
+ pub mod file_kind;
+ pub mod math;
+ pub mod reminder_time;
++pub mod site_icon;
+ pub mod text;
+diff --git a/src/rich_text/site_icon.rs b/src/rich_text/site_icon.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f77de527fb19aa642090cd9013902fa12c82a5a6
+--- /dev/null
++++ b/src/rich_text/site_icon.rs
+@@ -0,0 +1,26 @@
++//! A web site's icon as a 提及 or 书签 keeps it: a small PNG in a `data:` address (`fdl_core::web_link`).
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++use gpui::RenderImage;
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::sync::Arc;
++
++pub const HEAD: &str = "data:image/png;base64,";
++
++thread_local! { static DRAWN: RefCell<HashMap<String, Option<Arc<RenderImage>>>> = RefCell::default(); }
++
++/// The picture in `data`; None when it is no such thing.
++pub fn of(data: &str) -> Option<Arc<RenderImage>> {
++    let png = data.strip_prefix(HEAD).filter(|p| p.len() < 64 << 10)?;
++    DRAWN.with_borrow_mut(|all| {
++        if let Some(had) = all.get(png) { return had.clone() }
++        if all.len() >= 512 { all.clear() }
++        let drawn = STANDARD.decode(png).ok().and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Png).ok()).map(|im| {
++            let mut px = im.into_rgba8();
++            for p in px.pixels_mut() { p.0.swap(0, 2) }
++            Arc::new(RenderImage::new(vec![image::Frame::new(px)]))
++        });
++        all.insert(png.into(), drawn.clone());
++        drawn
++    })
++}
+diff --git a/src/rich_text/text.rs b/src/rich_text/text.rs
+index 1ad6787a5246589a29fea5bdaacf4004a255fd11..5edcf164017b1fe83f5002386c52ad5ec7d35ee8 100644
+--- a/src/rich_text/text.rs
++++ b/src/rich_text/text.rs
+@@ -475,6 +475,8 @@ enum EqBody {
+     File { line: ShapedLine, font: Font, kind: crate::rich_text::file_kind::Kind, icon: [f32; 3], text_x: f32 },
+     /// An @文档 link: page icon (or the page's emoji) and title.
+     Doc { line: ShapedLine, font: Font, emoji: Option<ShapedLine>, deleted: bool, icon: [f32; 3], text_x: f32 },
++    /// A web page's 提及: its site's icon (a globe for none) and the page's title.
++    Web { line: ShapedLine, font: Font, site: Option<std::sync::Arc<RenderImage>>, icon: [f32; 3], text_x: f32 },
+     /// 日期提醒: the clock icon box (x, y, size), filled when it notifies,
+     /// and the date text from `text_x`.
+     Reminder { line: ShapedLine, icon: [f32; 3], icon_color: Hsla, filled: bool, text_x: f32 },
+@@ -488,6 +490,7 @@ enum ObjSrc {
+     File(crate::model::FileBlock),
+     Rem(crate::model::InlineReminder),
+     Doc(crate::model::InlineDocLink),
++    Web(fdl_core::web_link::Page),
+     Note(String),
+ }
+ 
+@@ -544,6 +547,35 @@ fn doc_geom(ix: usize, l: &crate::model::InlineDocLink, spec: &TextSpec, row_w:
+     }
+ }
+ 
++/// A web page's 提及, as an @文档 looks; a title longer than the row ends in `…`.
++fn web_geom(ix: usize, page: &fdl_core::web_link::Page, spec: &TextSpec, row_w: f32, window: &mut Window) -> EqGeom {
++    let (fs, lh) = (spec.size, spec.line_height);
++    let font = Font {
++        family: theme::DOC_UI_FONT.into(),
++        features: FontFeatures::default(),
++        fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()])),
++        weight: mention_weight(spec.weight, theme::style().num("mention-doc.weight")),
++        style: FontStyle::Normal,
++    };
++    let shape = |s: String, window: &mut Window| {
++        let run = TextRun { len: s.len(), font: font.clone(), color: Theme::link(), background_color: None, underline: None, strikethrough: None };
++        window.text_system().shape_line(s.into(), px(fs), &[run], None)
++    };
++    let s = fs.round();
++    let text_x = 2. + s + 4.;
++    let room = (row_w - text_x - 2.).max(2. * fs);
++    let name: String = page.name().chars().take(200).collect();
++    let mut line = shape(name.clone(), window);
++    if f32::from(line.width) > room {
++        let cut = line.closest_index_for_x(px(room - fs));
++        let cut = (0..=cut.min(name.len())).rev().find(|&i| name.is_char_boundary(i)).unwrap_or(0);
++        line = shape(format!("{}…", name[..cut].trim_end()), window);
++    }
++    let w = text_x + f32::from(line.width) + 2.;
++    let site = crate::rich_text::site_icon::of(&page.icon);
++    EqGeom { ix, display: false, adv: w, box_y: [0., lh], view: [0., 0., w, lh], placeholder: false, ext: Some([0., lh]), body: EqBody::Web { line, font, site, icon: [2., (lh - s) / 2., s], text_x } }
++}
++
+ /// A footnote reference `[^id]`: the id as a superscript (.75em, baseline
+ /// raised .33em) in the link colour, 1px either side.
+ fn note_geom(ix: usize, id: &str, spec: &TextSpec, window: &mut Window) -> EqGeom {
+@@ -1061,6 +1093,10 @@ impl Element for RichTextElement {
+                     for (i, _) in self.text.text[r.clone()].char_indices() {
+                         eq_src.push((r.start + i, ObjSrc::Doc(l.clone())));
+                     }
++                } else if let Some(page) = fdl_core::web_link::mentioned(obj) {
++                    for (i, _) in self.text.text[r.clone()].char_indices() {
++                        eq_src.push((r.start + i, ObjSrc::Web(page.clone())));
++                    }
+                 } else if let Some(id) = obj.footnote() {
+                     for (i, _) in self.text.text[r.clone()].char_indices() {
+                         eq_src.push((r.start + i, ObjSrc::Note(id.to_string())));
+@@ -1147,6 +1183,7 @@ impl Element for RichTextElement {
+                     ObjSrc::File(f) => Rc::new(file_geom(*ix, f, &spec, row_w, window)),
+                     ObjSrc::Rem(r) => Rc::new(reminder_geom(*ix, r, &spec, window)),
+                     ObjSrc::Doc(l) => Rc::new(doc_geom(*ix, l, &spec, row_w, window)),
++                    ObjSrc::Web(p) => Rc::new(web_geom(*ix, p, &spec, row_w, window)),
+                     ObjSrc::Note(id) => Rc::new(note_geom(*ix, id, &spec, window)),
+                 })
+                 .collect();
+@@ -1500,6 +1537,7 @@ impl Element for RichTextElement {
+                 EqBody::Button { .. } => self.paint_button(eq, window, cx),
+                 EqBody::File { .. } => self.paint_file(eq, window, cx),
+                 EqBody::Doc { .. } => self.paint_doc(eq, window, cx),
++                EqBody::Web { .. } => self.paint_web(eq, window, cx),
+                 EqBody::Reminder { .. } => self.paint_reminder(eq, window, cx),
+                 EqBody::Note { .. } => self.paint_note(eq, window, cx),
+                 EqBody::Text { line, at, icon } => {
+@@ -1678,6 +1716,23 @@ impl RichTextElement {
+         });
+     }
+ 
++    fn paint_web(&self, eq: &PlacedEq, window: &mut Window, cx: &mut App) {
++        let EqBody::Web { line, font, site, icon, text_x } = &eq.geom.body else { return };
++        let (ix, v, o) = (eq.geom.ix, eq.view, eq.origin);
++        if self.selection.iter().chain(&self.secondary).any(|s| s.start <= ix && ix + 3 <= s.end) {
++            window.paint_quad(fill(v, Theme::selection()));
++        }
++        let ib = Bounds::new(point(o.x + px(icon[0]), o.y + px(icon[1])), size(px(icon[2]), px(icon[2])));
++        match site {
++            Some(im) => { let _ = window.paint_image(ib, ib, Corners::all(px(3.)), im.clone(), 0, false); }
++            None => { let _ = window.paint_svg(ib, "editor-icons/globe.svg".into(), None, TransformationMatrix::unit(), Theme::icon(), cx); }
++        }
++        let color = if self.hovered(eq, window) { Theme::link_hover() } else { Theme::link() };
++        let run = TextRun { len: line.text.len(), font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
++        let line = window.text_system().shape_line(line.text.clone(), line.font_size, &[run], None);
++        let _ = line.paint(point(o.x + px(*text_x), v.top()), v.size.height, TextAlign::Left, None, window, cx);
++    }
++
+     fn paint_note(&self, eq: &PlacedEq, window: &mut Window, cx: &mut App) {
+         let EqBody::Note { line, font, at } = &eq.geom.body else { return };
+         let ix = eq.geom.ix;
+@@ -1718,7 +1773,7 @@ impl RichTextElement {
+         // cursor; a formula keeps the arrow over the text's I-beam (#538).
+         for e in placed {
+             let cursor = match &e.geom.body {
+-                EqBody::Doc { .. } | EqBody::Note { .. } => CursorStyle::PointingHand,
++                EqBody::Doc { .. } | EqBody::Web { .. } | EqBody::Note { .. } => CursorStyle::PointingHand,
+                 EqBody::Button { disabled: false, .. } | EqBody::File { .. } | EqBody::Reminder { .. } => crate::design::CONTROL_CURSOR,
+                 _ => CursorStyle::Arrow,
+             };
+diff --git a/tools/harness/web_link.py b/tools/harness/web_link.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..471bae5fa3d929f467ea165605a36b65bc3d0d45
+--- /dev/null
++++ b/tools/harness/web_link.py
+@@ -0,0 +1,184 @@
++"""URL, 提及 and 书签 (src/editor/paste_ask.rs, web_link/), against a page served on this computer (nothing goes online):
++an address pasted stays a link and its page isn't asked for until another row is taken with ↓ and Enter. 提及 puts the
++page's title and icon among the words, 书签 a card with its picture, kept beside the note, on a line of its own; ⌘Z
++leaves the link again. Among words and in a table's cell only 提及 is offered, in a Markdown note the title as the
++link's words. The link deleted meanwhile, nothing is put in and no file is left. A page that isn't there says so and
++keeps the link; one that says nothing of itself is named by its address. Back to a link: a 提及's card, a 书签's menu.
++
++Build with --features devtools, then run this file. FDL_BIN selects another build. Needs Pillow. SHOTS_DIR keeps the
++screenshots, APPEARANCE=dark takes them dark. Only scratch libraries are used.
++"""
++from hlib import scratch_dir
++from concurrent.futures import ThreadPoolExecutor
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++import io, json, os, re, shutil, socket, subprocess, sys, threading, time
++from PIL import Image, ImageDraw
++
++here = Path(__file__).resolve().parent
++work = scratch_dir("quiet-web-link-")
++TITLE, SAYS = "Apple 的 <新> 设计", "一篇关于界面、字体与留白的长文，讲了为什么一张卡片只要说清楚三件事就够了：它是什么、讲了什么、从哪里来。剩下的都可以不要。"
++
++
++def picture(w, h, kind):
++    im = Image.new("RGB", (w, h), (64, 120, 210))
++    ImageDraw.Draw(im).ellipse((w * .2, h * .2, w * .8, h * .8), fill=(250, 200, 90))
++    out = io.BytesIO(); im.save(out, kind); return out.getvalue()
++
++
++def server():
++    asked = []
++
++    class Site(BaseHTTPRequestHandler):
++        def log_message(self, *a): pass
++
++        def do_GET(self):
++            asked.append(self.path)
++            status, kind, body = 404, "text/html", b"<title>404</title>"
++            if self.path == "/page":
++                time.sleep(1)
++                status, kind, body = 200, "text/html; charset=utf-8", (f'<html><head><title>x</title><meta property="og:title" content="{TITLE.replace("<", "&lt;")}"><meta property="og:description" content="{SAYS}">'
++                    '<meta property="og:image" content="/p.jpg"><link rel="icon" href="i.png"></head><body>…</body></html>').encode()
++            if self.path == "/plain": status, body = 200, b"<p>nothing</p>"
++            if self.path == "/p.jpg": status, kind, body = 200, "image/jpeg", picture(1200, 630, "JPEG")
++            if self.path == "/i.png": status, kind, body = 200, "image/png", picture(64, 64, "PNG")
++            self.send_response(status); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
++
++    s = ThreadingHTTPServer(("127.0.0.1", 0), Site)
++    threading.Thread(target=s.serve_forever, daemon=True).start()
++    return f"http://127.0.0.1:{s.server_port}", asked
++
++
++def run(name, steps, path="/page", note="Start.xml", body="<p></p>", start=None, url=None, html=None):
++    site, asked = server()
++    url = url or site + path
++    source = work / name / "source"
++    (source / ".quiet").mkdir(parents=True)
++    (source / ".quiet" / "preferences.json").write_text(json.dumps({"language": "zh", "english": False, "seen_version": "9.9.9",
++        "auto_update": False, "usage_stats": False, "crash_reports": False, "appearance": os.environ.get("APPEARANCE", "light")}))
++    (source / note).write_text("文字\n\n\n" if note.endswith(".md") else f"<title>Start</title>\n<p>文字</p>\n{body.replace('URL', url)}\n<p>后面</p>\n")
++    (work / name / "clip.txt").write_text(url)
++    if html:
++        (work / name / "clip.html").write_text(html.replace("URL", url))
++        steps = [f"clip html {work / name / 'clip.html'}", *steps]
++    script, out = work / name / "script.txt", work / name / "run"
++    # the caret on the empty line, under the words
++    start = start or ["resize 1000 760", "wait 900", "row Start", "wait 500", "click 600 188", "wait 200", "key end", "key down", "wait 100", f"clip text {work / name / 'clip.txt'}"]
++    if note.endswith(".md"): start[7:8] = ["key enter"]
++    script.write_text("\n".join([*start, *steps, "wait 400", "key cmd-s", "wait 600"]) + "\n")
++    code = subprocess.run([sys.executable, str(here / "run.py"), str(script), str(source), str(out)], stdout=subprocess.DEVNULL).returncode
++    log = (out / "log").read_text(errors="replace")
++    if os.environ.get("SHOTS_DIR"):
++        d = Path(os.environ["SHOTS_DIR"]); d.mkdir(parents=True, exist_ok=True)
++        for f in out.glob("*.png"): shutil.copy(f, d / f"{name}-{f.name}")
++    assert code == 0 and "PANIC" not in log, f"{name} failed:\n{log[-1500:]}"
++    return (out / "lib" / note).read_text(), url, asked, [p for p in (out / "lib").rglob("*") if p.suffix == ".jpg"]
++
++
++paste, wait = ["key cmd-v", "wait 400"], "wait 2600"
++mention, bookmark = ["key down", "wait 100", "key enter"], ["key down", "key down", "wait 100", "key enter"]
++link = lambda u: f'<a href="{u}">{u}</a>'
++NAME = TITLE.replace("<", "&lt;").replace(">", "&gt;")
++
++
++def keeps_link():
++    got, u, asked, _ = run("link", [*paste, "shot asked", "key down", "wait 100", "shot down", "key up", "type  好", "wait 1500"])
++    assert link(u) in got and "好" in got and not asked, f"{asked}\n{got}"
++    got, u, asked, _ = run("enter", [*paste, "key enter", "wait 200", "type 下一行", "wait 1000"])
++    assert link(u) in got and "<p>下一行</p>" in got and not asked, f"{asked}\n{got}"
++
++
++def mentions():
++    got, u, asked, files = run("mention", [*paste, *mention, "wait 400", "shot reading", "type  接着", wait, "shot done", "move 480 222", "wait 1600", "shot card"])
++    assert re.search(r'<p><a type="url-preview" href="%s" icon="data:image/png;base64,[^"]+">%s</a> 接着</p>' % (re.escape(u), NAME), got), got
++    assert "/p.jpg" not in asked and not files, f"a mention has no picture: {asked} {files}"
++    got, u, _, _ = run("mention-undo", [*paste, *mention, wait, "key cmd-z", "wait 300"])
++    assert link(u) in got and "url-preview" not in got, got
++
++
++def among_words():
++    got, u, _, _ = run("words", ["key up", "key end", *paste, "shot asked", *mention, wait, "shot done"])
++    assert re.search(r'<p>文字<a type="url-preview" href="%s"[^>]*>%s</a></p>' % (re.escape(u), NAME), got), got
++
++
++def bookmarks():
++    got, u, _, files = run("bookmark", [*paste, *bookmark, wait, "shot done", "rclick 600 250", "wait 500", "shot menu", "move 400 523", "wait 600", "shot submenu"])
++    m = re.search(r'<bookmark href="%s" title="([^"]*)" description="([^"]*)" icon="data:image/png;base64,[^"]+" image="([^"]+)"/>' % re.escape(u), got)
++    assert m and m[1] == TITLE.replace("<", "&lt;").replace(">", "&gt;") and m[2] == SAYS and len(files) == 1 and m[3].endswith(files[0].name), f"{files}\n{got}"
++    assert link(u) not in got and got.index("<bookmark") < got.index("后面"), got
++    got, u, _, _ = run("bookmark-undo", [*paste, *bookmark, wait, "key cmd-z", "wait 300"])
++    assert link(u) in got and "<bookmark" not in got, got
++
++
++def and_back():
++    over = [wait, "move 480 222", "wait 1600"]
++    got, u, _, _ = run("card-link", [*paste, *mention, *over, "click 366 176", "wait 400"])
++    assert link(u) in got and "url-preview" not in got, got
++    got, u, _, files = run("card-bookmark", [*paste, *mention, *over, "click 446 176", wait])
++    assert "<bookmark" in got and "url-preview" not in got and len(files) == 1, got
++    got, u, _, _ = run("menu-url", [*paste, *bookmark, wait, "rclick 600 250", "wait 500", "click 363 283", "wait 400"])
++    assert f"<p>{link(u)}</p>" in got and "<bookmark" not in got, got
++    got, u, _, _ = run("menu-mention", [*paste, *bookmark, wait, "rclick 600 250", "wait 500", "click 363 316", "wait 400"])
++    assert re.search(r'<p><a type="url-preview" href="%s"[^>]*>%s</a></p>' % (re.escape(u), NAME), got) and "<bookmark" not in got, got
++
++
++def places():
++    cell = '<table><tbody><tr><td><p>格</p></td><td><p>二</p></td></tr></tbody></table><grid><column width-ratio="0.5"><bookmark href="URL" title="窄的一栏里的书签，标题比这一栏长很多" description="说明"/></column><column width-ratio="0.5"><p>右 <a type="url-preview" href="URL">一个没有图标、标题又特别特别长、长到一行放不下的网页提及</a> 后</p></column></grid>'
++    got, u, _, _ = run("places", ["click 420 240", "wait 200", "key end", *paste, "shot asked", *mention, wait, "shot done"], body=cell)
++    assert re.search(r'<td>(<p>)?格<a type="url-preview" href="%s"' % re.escape(u), got) and got.count("<bookmark") == 1, got
++
++
++def titled():
++    html = '<meta charset="utf-8"><a href="URL">页面的标题</a>'
++    got, u, asked, _ = run("titled", [*paste, "shot asked", "type  好", "wait 300"], html=html)
++    assert f'<a href="{u}">页面的标题</a>' in got and "好" in got and not asked, got
++    got, u, _, _ = run("titled-mention", [*paste, *mention, wait], html=html)
++    assert re.search(r'<p><a type="url-preview" href="%s"[^>]*>%s</a></p>' % (re.escape(u), NAME), got) and "页面的标题" not in got, got
++
++
++def sentence():
++    with_words = "https://example.com/a，大家看看"
++    got, _, _, _ = run("sentence", [*paste, "shot pasted", *mention, "wait 600"], url=with_words)
++    assert '<a href="https://example.com/a">https://example.com/a</a>，大家看看' in got and "url-preview" not in got, got
++
++
++def unreachable():
++    # (one that hangs up, so that it was asked is known)
++    s = socket.create_server(("127.0.0.1", 0)); asked = []
++    def hang_up():
++        while True: c, _ = s.accept(); asked.append(1); c.close()
++    threading.Thread(target=hang_up, daemon=True).start()
++    closed = f"http://127.0.0.1:{s.getsockname()[1]}/a"
++    mentioned = '<p><a type="url-preview" href="URL">原来的标题</a></p>'
++    got, u, _, _ = run("unreachable", ["move 420 222", "wait 1600", "shot card", "click 418 176", "wait 1500", "shot after"], url=closed, body=mentioned)
++    assert asked and mentioned.replace("URL", u) in got and "<bookmark" not in got, got
++
++
++def deleted():
++    got, u, asked, files = run("deleted", [*paste, *bookmark, "wait 300", "key cmd-z", "wait 200", "type 改了", wait])
++    assert asked and "<bookmark" not in got and "改了" in got and not files, f"{files}\n{got}"
++
++
++def failures():
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0)); closed = f"http://127.0.0.1:{s.getsockname()[1]}/a"
++    got, u, _, _ = run("closed", [*paste, *bookmark, "wait 1200", "shot toast"], url=closed)
++    assert link(u) in got and "<bookmark" not in got, got
++    got, u, _, _ = run("plain", [*paste, *bookmark, wait, "shot done"], "/plain")
++    assert f'<bookmark href="{u}" title=""' in got or f'<bookmark href="{u}"/>' in got or '<bookmark href="%s" title="%s"' % (u, u.removeprefix("http://")) in got, got
++
++
++def markdown():
++    got, u, _, files = run("markdown", [*paste, "shot asked", *mention, wait, "shot done"], note="Start.md")
++    assert u in got and TITLE.split()[0] in got and "bookmark" not in got and "data:" not in got and not files, got
++
++
++if __name__ == "__main__":
++    jobs = [keeps_link, mentions, among_words, bookmarks, and_back, places, titled, sentence, unreachable, deleted, failures, markdown]
++    only = [j for j in jobs if j.__name__ in sys.argv[1:]] or jobs
++    bad = 0
++    with ThreadPoolExecutor(4) as pool:
++        for j, f in [(j, pool.submit(j)) for j in only]:
++            try: f.result(); print("ok  ", j.__name__, flush=True)
++            except Exception as e: bad += 1; print("FAIL", j.__name__, e, flush=True)
++    sys.exit(bad and 1)
+diff --git a/tools/harness/web_video.py b/tools/harness/web_video.py
+index 621068d7f402a5ae92fc979a2fba158292e70459..785bf9c29d2a0be878988bbb2a765c78e0e4ec70 100644
+--- a/tools/harness/web_video.py
++++ b/tools/harness/web_video.py
+@@ -2,7 +2,8 @@
+ 
+ With 自动下载网络图片 off, so nothing here goes online: a player is a still card until clicked. The address pasted on an
+ empty line stays a link, with the question under it: typing on and Enter keep it, ↓ and Enter make it a video, ⌘Z
+-leaves the link, ⌘⇧Z the video again; pasted after words or with ⌘⇧V, and one of another site, it is never asked about;
++leaves the link, ⌘⇧Z the video again; pasted after words or with ⌘⇧V, and one of another site, it is no video
++(web_link.py has the other forms);
+ 「/」 › 网页视频 takes a bare address and says no to another site's. What is written to the note is checked each time.
+ 
+ Build with --release --features devtools, then run this file (macOS). FDL_BIN selects another build. Only scratch libraries are used.
+@@ -49,11 +50,11 @@ got = run("undo", [*paste, *take, "key cmd-z"])
+ assert "<iframe" not in got and LINK in got, f"⌘Z leaves no link:\n{got}"
+ got = run("redo", [*paste, *take, "key cmd-z", "wait 200", "key cmd-shift-z"])
+ assert FRAME in got, f"⌘⇧Z brings no video back:\n{got}"
+-got = run("words", ["key up", "key end", *paste, *take])
++got = run("words", ["key up", "key end", *paste])
+ assert "<iframe" not in got and BILI in got, f"an address pasted after words:\n{got}"
+ got = run("plain", ["key cmd-shift-v", "wait 400", *take])
+ assert "<iframe" not in got and BILI in got, f"⌘⇧V:\n{got}"
+-got = run("other", [*paste, *take], OTHER)
++got = run("other", paste, OTHER)
+ assert "<iframe" not in got and OTHER in got, f"another site's address:\n{got}"
+ slash = ["type /网页视频", "wait 300", "key enter", "wait 400"]
+ got = run("slash", [*slash, f"type {OTHER}", "key enter", "wait 300", "key cmd-a", f"type {BILI.removeprefix('https://')}", "key enter"])
