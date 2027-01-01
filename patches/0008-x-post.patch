@@ -1,15 +1,71 @@
+diff --git a/crates/core/src/docxml.rs b/crates/core/src/docxml.rs
+index 8f60bb4b2838a69568dd9a0b85e961c9ca448190..29fbb2e3093342bb9bea29a1b9ea698901a9c0ce 100644
+--- a/crates/core/src/docxml.rs
++++ b/crates/core/src/docxml.rs
+@@ -1227,6 +1227,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
+             if let Some(c) = text_color {
+                 s.push_str(&format!(" text-color=\"{}\"", esc_attr(&c.0)));
+             }
++            s.push_str(folded_attr(crate::x_post::is_compact(b)));
+             if let Some(t) = md {
+                 s.push_str(&format!(" md-type=\"{}\"", esc_attr(t)));
+             }
+diff --git a/crates/core/src/editor/core.rs b/crates/core/src/editor/core.rs
+index 692181b013d164bcde9fa6c8a76d69a200cda264..e21958731071760a4349feb6b78ad32733e83cbe 100644
+--- a/crates/core/src/editor/core.rs
++++ b/crates/core/src/editor/core.rs
+@@ -366,7 +366,7 @@ fn units_walk(blocks: &[Block], scope: Option<BlockId>, out: &mut Vec<Unit>, hid
+                 if !b.folded {
+                     walk(&b.children, scope, out, None);
+                 }
+-            } else if b.kind.is_container() {
++            } else if b.kind.is_container() && !crate::x_post::is_compact(b) {
+                 walk(&b.children, scope, out, None);
+             } else if let BlockKind::Table(t) = &b.kind {
+                 for row in &t.rows {
+@@ -1619,7 +1619,7 @@ impl Core {
+                 }
+                 None if us().iter().any(|u| u.id == p.block) => Pos::new(p.block, 0),
+                 // A picture or other atomic block a fold hides is still there (`reveal_caret` shows it).
+-                None if core.block(p.block).is_some_and(|b| !b.kind.is_container() && !matches!(b.kind, BlockKind::Table(_))) => Pos::new(p.block, 0),
++                None if core.block(p.block).is_some_and(|b| (!b.kind.is_container() || crate::x_post::is_compact(b)) && !matches!(b.kind, BlockKind::Table(_))) => Pos::new(p.block, 0),
+                 None => Pos::new(us().get(1).map(|u| u.id).unwrap_or(TITLE), 0),
+             }
+         };
+@@ -3433,7 +3433,7 @@ impl Core {
+         }
+     }
+ 
+-    fn fix_selection_after_fold(&mut self, id: BlockId) {
++    pub(super) fn fix_selection_after_fold(&mut self, id: BlockId) {
+         let us = self.units();
+         if let Some(bs) = self.block_sel {
+             // A block selection reaching into what just got hidden is dropped.
+@@ -5426,6 +5426,7 @@ impl Core {
+     /// after a folded heading get their caret all the same (`reveal_caret` opens it).
+     pub fn caret_to_end_of(&mut self, id: BlockId) {
+         fn last(b: &Block) -> Option<BlockId> {
++            if crate::x_post::is_compact(b) { return Some(b.id) }
+             let inner = match &b.kind {
+                 BlockKind::Table(t) => t.rows.iter().flatten().rev().find_map(|c| c.blocks.iter().rev().find_map(last)),
+                 _ => b.children.iter().rev().find_map(last),
 diff --git a/crates/core/src/editor/fuzz_tests.rs b/crates/core/src/editor/fuzz_tests.rs
-index 95f21e0535b6b7c292e364064c2726fcc421a9fa..2cc05f5f76a2990bca2c2470760b85fce93e59e8 100644
+index 95f21e0535b6b7c292e364064c2726fcc421a9fa..a48f10c9bfea070fd601534f1ac0011bd68146f2 100644
 --- a/crates/core/src/editor/fuzz_tests.rs
 +++ b/crates/core/src/editor/fuzz_tests.rs
-@@ -494,7 +494,22 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
+@@ -494,7 +494,27 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
  fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
      let us = c.units();
      let any = |rng: &mut Rng| rng.pick(&us).id;
 -    match rng.below(43) {
 +    match rng.below(44) {
-+        // X 帖子: a card in place of a link, asked for a while ago
++        // X 帖子: a card in place of a link, asked for a while ago; shown as one line, and whole again
 +        43 => {
++            let cards = visible(c, crate::x_post::is_card);
++            if let Some(&id) = cards.get(rng.below(cards.len().max(1))).filter(|_| rng.chance(40)) {
++                let on = c.block(id).is_some_and(|b| !b.folded);
++                return format!("set_post_compact({id:?}, {on}) = {}", c.set_post_compact(id, on))
++            }
 +            let id = any(rng);
 +            if rng.chance(50) && matches!(c.kind_of(id), Some(BlockKind::Text)) && c.text_of(id).is_some_and(|t| t.is_empty()) {
 +                c.checkpoint(EditKind::Other);
@@ -35,12 +91,25 @@ index 19f53d3d340ccfc73103d3f4784874786a29dddb..024c91107cc6085be4bfb141cf4fb324
  pub mod vim;
  mod web_video;
 +mod x_post;
+diff --git a/crates/core/src/editor/table_ops.rs b/crates/core/src/editor/table_ops.rs
+index 0e34cec04aaaac669d37e3c346fa8869509806d4..64375ec5b0293762b0f09c2dc2930bd15d0207f3 100644
+--- a/crates/core/src/editor/table_ops.rs
++++ b/crates/core/src/editor/table_ops.rs
+@@ -44,7 +44,7 @@ fn first_leaf(blocks: &[Block]) -> Option<BlockId> {
+     match &b.kind {
+         k if k.has_text() => Some(b.id),
+         BlockKind::Table(t) => t.cells().next().and_then(|(_, _, c)| first_leaf(&c.blocks)),
+-        k if k.is_container() => first_leaf(&b.children).or(Some(b.id)),
++        k if k.is_container() && !crate::x_post::is_compact(b) => first_leaf(&b.children).or(Some(b.id)),
+         _ => Some(b.id),
+     }
+ }
 diff --git a/crates/core/src/editor/x_post.rs b/crates/core/src/editor/x_post.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9b751ce26572fe720e1ba5c50268ea987c6e9b49
+index 0000000000000000000000000000000000000000..122e26d8864e2cbd0223734764f81dff7a0bfbd1
 --- /dev/null
 +++ b/crates/core/src/editor/x_post.rs
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,122 @@
 +//! A link made the post it is the address of (`crate::x_post`).
 +use super::core::{Core, EditKind, Pos, Selection, TITLE, siblings_at};
 +use crate::model::*;
@@ -72,6 +141,22 @@ index 0000000000000000000000000000000000000000..9b751ce26572fe720e1ba5c50268ea98
 +        }
 +        Some(id)
 +    }
++
++    /// 精简显示 / 全部显示 of post `id`: saved like a fold, outside the edit history. A caret among what it hides goes
++    /// to the card, and one on the card to its first words when it opens. Returns whether anything changed.
++    pub fn set_post_compact(&mut self, id: BlockId, on: bool) -> bool {
++        if !self.block(id).is_some_and(|b| crate::x_post::is_card(b) && b.folded != on) { return false }
++        let Some(b) = self.block_mut(id) else { return false };
++        b.folded = on;
++        let first = b.children.iter().find(|b| b.kind.has_text()).map(|b| b.id);
++        self.generation += 1;
++        self.dirty = true;
++        if let Some(first) = first.filter(|_| !on) {
++            for p in [&mut self.sel.anchor, &mut self.sel.head] { if p.block == id { *p = Pos::new(first, 0) } }
++        }
++        self.fix_selection_after_fold(id);
++        true
++    }
 +}
 +
 +#[cfg(test)]
@@ -96,6 +181,43 @@ index 0000000000000000000000000000000000000000..9b751ce26572fe720e1ba5c50268ea98
 +        c.sel = Selection::caret(Pos::new(id, URL.len()));
 +        c.link_to_post(id, URL, card()).unwrap();
 +        assert_eq!(c.sel, Selection::caret(Pos::new(after, 0)));
++    }
++
++    #[test]
++    fn a_compact_card_is_one_stop() {
++        let mut c = core("<p>前</p><callout emoji=\"𝕏\"><p>@a</p><p>hi</p><img src=\"a.png\"/></callout><p>后</p>");
++        let ids: Vec<_> = c.doc.blocks.iter().map(|b| b.id).collect();
++        let inside = c.doc.blocks[1].children[1].id;
++        c.sel = Selection::caret(Pos::new(inside, 1));
++        assert!(c.set_post_compact(ids[1], true) && !c.set_post_compact(ids[1], true) && !c.set_post_compact(ids[0], true));
++        assert_eq!(c.sel, Selection::caret(Pos::new(ids[1], 0)));
++        assert_eq!(c.units().iter().map(|u| u.id).collect::<Vec<_>>(), [TITLE, ids[0], ids[1], ids[2]]);
++        assert!(c.is_hidden(inside));
++        // open again, to its first words
++        assert!(c.set_post_compact(ids[1], false));
++        assert_eq!(c.sel.head, Pos::new(c.doc.blocks[1].children[0].id, 0));
++        // deleted whole, as a picture is, and back as it was
++        c.set_post_compact(ids[1], true);
++        c.sel = Selection::caret(Pos::new(ids[2], 0));
++        c.backspace();
++        assert_eq!(c.doc.blocks.iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>(), ["前", "后"]);
++        while c.undo() {}
++        assert!(c.doc.blocks.len() == 3 && crate::x_post::is_compact(&c.doc.blocks[1]));
++    }
++
++    #[test]
++    fn a_compact_card_is_copied_whole() {
++        let mut c = core("<p>前</p><callout emoji=\"𝕏\" folded=\"true\"><p>@a</p><p>hi</p></callout><p>后</p>");
++        let (first, card, last) = (c.doc.blocks[0].id, c.doc.blocks[1].id, c.doc.blocks[2].id);
++        for (a, b) in [(Pos::new(first, 0), Pos::new(last, 3)), (Pos::new(first, 3), Pos::new(card, 0)), (Pos::new(card, 0), Pos::new(card, 0))] {
++            c.sel = Selection { anchor: a, head: b };
++            let got = c.selected_blocks_content();
++            let b = got.iter().find(|b| crate::x_post::is_compact(b)).unwrap();
++            assert_eq!(b.children.iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>(), ["@a", "hi"]);
++        }
++        // one that is a card no longer hides nothing
++        if let BlockKind::Callout { emoji, .. } = &mut c.block_mut(card).unwrap().kind { *emoji = "💡".into() }
++        assert_eq!(c.units().len(), 5);
 +    }
 +
 +    #[test]
@@ -124,10 +246,10 @@ index 7732b0e00e9c2336a4cf7a57c67e4edc7d3f7f9e..7d03dfb793ef4a326bdbbbdfe720a727
  pub mod zip_export;
 diff --git a/crates/core/src/x_post.rs b/crates/core/src/x_post.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac72d0470cde9f7be7e6207c5a5726b34ffac29c
+index 0000000000000000000000000000000000000000..4b4bc004917f80fbaade93ad9fde7a0817a2cdbb
 --- /dev/null
 +++ b/crates/core/src/x_post.rs
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,435 @@
 +//! X 帖子: one post on X kept in the note, its pictures and videos with it, as a 高亮块 of ordinary blocks — so it
 +//! reads in any build, is searched and exported as the rest of the page is, and can be edited. What the post says
 +//! comes from FxEmbed (`api`), which answers without an account; the files come from X's own servers.
@@ -293,16 +415,61 @@ index 0000000000000000000000000000000000000000..ac72d0470cde9f7be7e6207c5a5726b3
 +}
 +
 +/// What the card says besides the post.
-+pub struct Says { /** 在 X 上查看 */ pub view: &'static str, /** {n} 票 */ pub votes: &'static str, /** 引用的帖子已删除或不公开 */ pub gone: &'static str }
++pub struct Says { /** {n} 票 */ pub votes: &'static str, /** 引用的帖子已删除或不公开 */ pub gone: &'static str }
++
++/// The 高亮块 a post is kept as has this for its emoji.
++pub const ICON: &str = "𝕏";
++
++pub fn is_card(b: &Block) -> bool { matches!(&b.kind, BlockKind::Callout { emoji, .. } if emoji == ICON) }
++
++/// Shown as one line or two (精简显示): one stop for the caret, as a picture is, its blocks hidden as a fold's are.
++pub fn is_compact(b: &Block) -> bool { b.folded && is_card(b) }
++
++/// What a compact card says.
++#[derive(Debug, Default, PartialEq)]
++pub struct Brief { pub name: String, /** @账号 · the date */ pub by: String, pub words: String, /** The first picture or video, and how many there are. */ pub first: Option<Block>, pub files: usize }
++
++pub fn brief(card: &Block) -> Brief {
++    fn read(blocks: &[Block], quoted: bool, out: &mut Brief) {
++        for b in blocks {
++            match &b.kind {
++                BlockKind::Image { .. } | BlockKind::File(_) => { out.files += 1; if out.first.is_none() { out.first = Some(b.clone()) } }
++                BlockKind::Quote if !quoted => continue,
++                _ => {}
++            }
++            let t = b.text.text.trim();
++            // (not the address the first posts kept had on a last line)
++            let address = b.text.spans().all(|(_, m)| m.link.as_deref().is_some_and(|u| id(u).is_some()));
++            if b.kind.has_text() && !t.is_empty() && !address {
++                if !out.words.is_empty() { out.words.push(' ') }
++                out.words.extend(t.split_whitespace().flat_map(|w| [w, " "]));
++                out.words.truncate(out.words.trim_end().len());
++            }
++            read(&b.children, quoted, out);
++        }
++    }
++    let mut out = Brief::default();
++    let Some((head, rest)) = card.children.split_first() else { return out };
++    let name = head.text.spans().take_while(|(_, m)| m.bold).last().map_or(0, |(r, _)| r.end);
++    (out.name, out.by) = (head.text.text[..name].trim().into(), head.text.text[name..].trim().into());
++    read(rest, false, &mut out);
++    // nothing of its own: what it quotes
++    if out.words.is_empty() && out.files == 0 { read(rest, true, &mut out) }
++    out
++}
++
++/// Where a card's post is: the link on its date (the first posts kept had it on a last line instead).
++pub fn address(card: &Block) -> Option<String> {
++    let link = |b: &Block| b.text.spans().filter_map(|(_, m)| m.link.clone()).find(|u| id(u).is_some());
++    card.children.first().and_then(link).or_else(|| card.children.last().and_then(link))
++}
 +
 +/// The post as a 高亮块; in a Markdown note (`markdown`), which has neither those nor columns, as a quote.
 +/// `grids`: pictures may go side by side.
 +pub fn card(p: Post, grids: bool, markdown: bool, says: &Says) -> Block {
-+    let (url, grids) = (p.url(), grids && !markdown);
-+    let mut all = blocks(p, grids, markdown, says);
-+    all.push(line(&[(says.view, Marks { link: Some(url), ..Default::default() })]));
++    let all = blocks(p, grids && !markdown, markdown, says);
 +    let c = |n: &str| Some(ColorName(n.into()));
-+    let kind = if markdown { BlockKind::Quote } else { BlockKind::Callout { emoji: "𝕏".into(), bg: c("light-gray"), border: c("gray"), text_color: None, md: None } };
++    let kind = if markdown { BlockKind::Quote } else { BlockKind::Callout { emoji: ICON.into(), bg: c("light-gray"), border: c("gray"), text_color: None, md: None } };
 +    Block::new(kind, RichText::default()).with_children(all)
 +}
 +
@@ -315,8 +482,10 @@ index 0000000000000000000000000000000000000000..ac72d0470cde9f7be7e6207c5a5726b3
 +fn blocks(p: Post, grids: bool, markdown: bool, says: &Says) -> Vec<Block> {
 +    let bold = || Marks { bold: true, ..Default::default() };
 +    let gray = || Marks { text_color: Some(ColorName("gray".into())), ..Default::default() };
-+    let when = if p.at == 0 { String::new() } else { let (y, m, d, h, mi) = crate::time::civil(p.at); format!(" · {y}-{m:02}-{d:02} {h:02}:{mi:02}") };
-+    let mut out = vec![line(&[(&p.author, bold()), (" ", Marks::default()), (&format!("@{}{when}", p.user), gray())])];
++    let when = if p.at == 0 { String::new() } else { let (y, m, d, h, mi) = crate::time::civil(p.at); format!("{y}-{m:02}-{d:02} {h:02}:{mi:02}") };
++    // (the post's address on its date, as on X)
++    let (user, to) = (format!("@{}", p.user), Marks { link: Some(p.url()), ..gray() });
++    let mut out = vec![line(&[(&p.author, bold()), (" ", Marks::default()), (&user, if when.is_empty() { to.clone() } else { gray() }), (if when.is_empty() { "" } else { " · " }, gray()), (&when, to)])];
 +    // a blank line starts a paragraph
 +    let (mut at, end) = (0, p.text.len());
 +    while at < end {
@@ -384,7 +553,7 @@ index 0000000000000000000000000000000000000000..ac72d0470cde9f7be7e6207c5a5726b3
 +mod tests {
 +    use super::*;
 +    use serde_json::json;
-+    const SAYS: Says = Says { view: "在 X 上查看", votes: "{n} 票", gone: "引用的帖子已删除或不公开" };
++    const SAYS: Says = Says { votes: "{n} 票", gone: "引用的帖子已删除或不公开" };
 +
 +    #[test]
 +    fn only_a_posts_address_is_one() {
@@ -433,12 +602,42 @@ index 0000000000000000000000000000000000000000..ac72d0470cde9f7be7e6207c5a5726b3
 +        let doc = Document { blocks: vec![card(p, true, false, &SAYS)], ..Default::default() };
 +        // (the library's own tags are the user's)
 +        assert!(doc.tags().is_empty(), "{:?}", doc.tags());
++        assert_eq!((is_card(&doc.blocks[0]), address(&doc.blocks[0]).as_deref()), (true, Some("https://x.com/jane/status/42")));
 +        let xml = crate::docxml::serialize(&doc);
 +        assert_eq!(crate::docxml::serialize(&crate::docxml::parse(&xml).unwrap()), xml);
 +        let xml = xml.lines().map(str::trim_start).collect::<String>();
-+        for s in ["<b>Jane &amp; Co</b>", ">@jane · 2023-11-1", "<a href=\"https://x.com/Bob\">@Bob</a>, see <a href=\"https://example.com/a/very/long/way\">example.com/a/very…</a> <a href=\"https://x.com/hashtag/sky\">#sky</a><br/>same paragraph</p>",
++        for s in ["<b>Jane &amp; Co</b>", ">@jane · <a href=\"https://x.com/jane/status/42\">2023-11-1", "<a href=\"https://x.com/Bob\">@Bob</a>, see <a href=\"https://example.com/a/very/long/way\">example.com/a/very…</a> <a href=\"https://x.com/hashtag/sky\">#sky</a><br/>same paragraph</p>",
 +            "<p>next &amp; last <a href=\"https://x.com/hashtag/tag2\">#tag2</a></p><grid>", "<column width-ratio=\"0.64\"><img src=\"a.jpg\"", "name=\"jane-42\"", "<li>Yes", "57.5%", "17,502,391 票",
-+            "引用的帖子已删除或不公开", "<a href=\"https://x.com/jane/status/42\">在 X 上查看</a></p></callout>"] { assert!(xml.contains(s), "{s}\n{xml}"); }
++            "引用的帖子已删除或不公开</span></p></blockquote></callout>"] { assert!(xml.contains(s), "{s}\n{xml}"); }
++    }
++
++    /// The first posts kept had their address on a last line.
++    #[test]
++    fn a_card_knows_its_post() {
++        let doc = crate::docxml::parse("<title>T</title><callout emoji=\"𝕏\"><p><b>A</b> @a</p><p>see <a href=\"https://x.com/b/status/2\">this</a></p><p><a href=\"https://x.com/a/status/1\">在 X 上查看</a></p></callout><callout emoji=\"💡\"><p>x</p></callout>").unwrap();
++        assert_eq!(address(&doc.blocks[0]).as_deref(), Some("https://x.com/a/status/1"));
++        assert_eq!([is_card(&doc.blocks[0]), is_card(&doc.blocks[1])], [true, false]);
++        assert_eq!(brief(&doc.blocks[0]), Brief { name: "A".into(), by: "@a".into(), words: "see this".into(), first: None, files: 0 });
++    }
++
++    #[test]
++    fn a_compact_card_says_who_and_what() {
++        let mut p = read(&answer(), &SERVERS).unwrap();
++        saved(&mut p);
++        let mut c = card(p, true, false, &SAYS);
++        let b = brief(&c);
++        assert_eq!((b.name.as_str(), b.files), ("Jane & Co", 3));
++        assert!(b.by.starts_with("@jane · 2023-11-1") && b.words.starts_with("Hi @Bob, see example.com/a/very… #sky same paragraph next & last #tag2 Yes"), "{b:?}");
++        assert!(matches!(b.first.unwrap().kind, BlockKind::Image { ref src, .. } if src == "a.jpg"));
++        // (kept with the note, and read back)
++        assert!(!is_compact(&c));
++        c.folded = true;
++        let xml = crate::docxml::serialize(&Document { blocks: vec![c], ..Default::default() });
++        assert!(xml.contains(" folded=\"true\">"), "{xml}");
++        assert!(is_compact(&crate::docxml::parse(&xml).unwrap().blocks[0]));
++        // only a quote: that
++        let q = json!({ "status": { "type": "status", "id": "1", "author": { "screen_name": "a" }, "text": "", "quote": { "type": "status", "id": "2", "author": { "screen_name": "b" }, "text": "older" } } });
++        assert_eq!(brief(&card(read(&q, &SERVERS).unwrap(), true, false, &SAYS)).words, "b @b older");
 +    }
 +
 +    #[test]
@@ -486,10 +685,36 @@ index 0000000000000000000000000000000000000000..ac72d0470cde9f7be7e6207c5a5726b3
 +        assert_eq!(commas(1234567), "1,234,567");
 +    }
 +}
+diff --git a/src/editor/file.rs b/src/editor/file.rs
+index 36021b1d271079892e75d75f13a9a06a9bc2e53d..481852d515a0b607839ac496a664dca1516b7352 100644
+--- a/src/editor/file.rs
++++ b/src/editor/file.rs
+@@ -168,6 +168,12 @@ impl FileUi {
+         t
+     }
+ 
++    /// A picture of the video `f`, once there is one.
++    pub(super) fn film_still(&self, f: &FileBlock) -> Option<PathBuf> {
++        let p = local_path(f).filter(|p| p.exists())?;
++        match self.thumb(&p, Kind::Video) { Thumb::Ready(t) => Some(t), _ => None }
++    }
++
+     fn player(&self, p: &Path) -> Option<Rc<player::Player>> {
+         if let Some(pl) = self.players.borrow().get(p) {
+             return pl.clone();
 diff --git a/src/editor/image.rs b/src/editor/image.rs
-index 8897206931f1634e47f30ef51717e316424da83e..0e088fc5be6857eb82151178c32e9686026a1e10 100644
+index 8897206931f1634e47f30ef51717e316424da83e..b25788fb4fb58105c5b02af587e7070d14f97441 100644
 --- a/src/editor/image.rs
 +++ b/src/editor/image.rs
+@@ -312,7 +312,7 @@ impl ImageUi {
+         d
+     }
+ 
+-    fn local(&self, src: &str) -> Option<PathBuf> {
++    pub(super) fn local(&self, src: &str) -> Option<PathBuf> {
+         match self.resolve(src) {
+             Src::Local(p) => Some(p),
+             _ => None,
 @@ -2629,7 +2629,7 @@ pub(super) fn image_block_from(assets: &Path, bytes: &[u8], ext: &str) -> Result
  
  /// `image_block_from` for a file that has a name of its own, which its copy keeps.
@@ -556,12 +781,14 @@ index 08884a29cdaac77feeeb17e7edc47bc397ccd70d..ba6ae321d250508269372409e55bb326
          assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
          let r = filter_slash("list");
 diff --git a/src/editor/mod.rs b/src/editor/mod.rs
-index 5a3eed655df79b486e640ac85cf78cbcde1d3d87..c0164cfbe5d4822d154389d1fadf4b28ea56e1d3 100644
+index 5a3eed655df79b486e640ac85cf78cbcde1d3d87..1d5439adb64ab253df2b083355495cf32a83cf10 100644
 --- a/src/editor/mod.rs
 +++ b/src/editor/mod.rs
-@@ -64,6 +64,8 @@ pub(crate) mod touch;
+@@ -63,7 +63,10 @@ mod toc;
+ pub(crate) mod touch;
  pub mod view;
  mod paste_ask;
++mod post_card;
  mod web_video;
 +#[cfg(not(any(mobile, target_family = "wasm")))]
 +mod x_post;
@@ -569,10 +796,26 @@ index 5a3eed655df79b486e640ac85cf78cbcde1d3d87..c0164cfbe5d4822d154389d1fadf4b28
  /// What an editor asks of the window it is in, which it doesn't hold (`app::editor_host`, given
  /// at the start): a board's link out followed there, and the document the window shows.
 diff --git a/src/editor/overlays.rs b/src/editor/overlays.rs
-index 1dab67bc009e4e27e2e623909f29ab9544e1185f..62c804dd236014e3981e763885653fddfd8c7aa0 100644
+index 1dab67bc009e4e27e2e623909f29ab9544e1185f..99b32744959c8087983517e9d4427503822f3ff1 100644
 --- a/src/editor/overlays.rs
 +++ b/src/editor/overlays.rs
-@@ -442,6 +442,8 @@ impl Editor {
+@@ -123,6 +123,7 @@ pub fn kind_icon(k: &BlockKind) -> &'static str {
+         BlockKind::Todo { .. } => "todo",
+         BlockKind::Code { .. } => "braces",
+         BlockKind::Quote => "quote",
++        BlockKind::Callout { emoji, .. } if emoji == fdl_core::x_post::ICON => "comment",
+         BlockKind::Callout { .. } => "callout",
+         BlockKind::Divider => "divider",
+         BlockKind::Image { .. } => "image",
+@@ -145,6 +146,7 @@ pub fn kind_color(k: &BlockKind) -> Hsla {
+     theme::c(match k {
+         BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } | BlockKind::Grid | BlockKind::Column { .. } => menus::INDIGO,
+         BlockKind::Code { .. } | BlockKind::Html(_) => menus::GREEN,
++        BlockKind::Callout { emoji, .. } if emoji == fdl_core::x_post::ICON => menus::NEUTRAL,
+         BlockKind::Divider | BlockKind::Callout { .. } => menus::ORANGE,
+         BlockKind::Image { .. } => menus::YELLOW,
+         BlockKind::Table(_) | BlockKind::DataTable(_) => menus::TEAL,
+@@ -442,6 +444,8 @@ impl Editor {
          out.extend(self.slash_menu(window, cx));
          out.extend(self.mention_panel(window, cx));
          out.extend(self.ask_menu(window, cx));
@@ -581,6 +824,16 @@ index 1dab67bc009e4e27e2e623909f29ab9544e1185f..62c804dd236014e3981e763885653fdd
          out.extend(self.callout_bar(cx));
          out.extend(self.brush_pointer(window));
          if let Some(t) = self.toolbar(window, cx) {
+@@ -1363,7 +1367,8 @@ impl Editor {
+             None => (self.handle_block()?, false),
+             _ => return None,
+         };
+-        if !matches!(self.core.kind_of(block), Some(BlockKind::Callout { .. })) {
++        // (a post's card has colours of its own)
++        if self.core.block(block).is_none_or(|b| !matches!(b.kind, BlockKind::Callout { .. }) || fdl_core::x_post::is_card(b)) {
+             return None;
+         }
+         let b = self.block_rect(block)?;
 diff --git a/src/editor/paste_ask.rs b/src/editor/paste_ask.rs
 index 2b270d089c565fddf2cfeb17d7cd46672ff6aa4d..b0289f5b9c4f1d37f87be649491a0999d3050deb 100644
 --- a/src/editor/paste_ask.rs
@@ -701,11 +954,191 @@ index 2b270d089c565fddf2cfeb17d7cd46672ff6aa4d..b0289f5b9c4f1d37f87be649491a0999
      #[gpui::test]
      fn a_video_is_one_when_asked_for(cx: &mut TestAppContext) {
          let (e, cx) = open(cx);
+diff --git a/src/editor/post_card.rs b/src/editor/post_card.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7631820e1e399c2fb7391fe5144c0a18decf99aa
+--- /dev/null
++++ b/src/editor/post_card.rs
+@@ -0,0 +1,103 @@
++//! A post from X as the note shows it: the 高亮块 it is kept as (`fdl_core::x_post::card`), drawn as a white card
++//! with 𝕏 at its corner, which opens the post. 全部显示 is the whole of it, its words edited in place; 精简显示 is who,
++//! two lines of what and the first picture, and one stop for the caret (`Core::set_post_compact`). The switch comes
++//! up beside 𝕏 once the card is clicked, as a code block's buttons do.
++
++use super::render::{Env, R, block_rtl, outer_ring};
++use super::view::{Editor, Menu};
++use crate::design::{Button, ButtonSize, Popover, color, shadow};
++use crate::editor_theme::Theme;
++use crate::editor_ui::{TipExt as _, icon};
++use crate::l10n::tr;
++use crate::model::{Block, BlockId, BlockKind};
++use crate::pictures::picture;
++use fdl_core::x_post;
++use gpui::{prelude::FluentBuilder, *};
++
++const PAD: (f32, f32) = (16., 12.);
++const RADIUS: f32 = 12.;
++/// What the first line leaves free for 𝕏, and its size.
++pub(super) const CORNER: f32 = 32.;
++const ICON: f32 = 28.;
++/// The picture of a compact card, as tall as its three lines.
++const COVER: f32 = 60.;
++
++impl R<'_> {
++    pub(super) fn post_card(&self, b: &Block, env: Env, cx: &mut Context<Editor>) -> AnyElement {
++        let (id, rtl, compact) = (b.id, block_rtl(b), x_post::is_compact(b));
++        let menu_on = matches!(&self.ed.menu, Some(Menu::Block { block, .. }) | Some(Menu::Add { block, .. }) if *block == id);
++        // the caret on a compact card, or among the words of a whole one
++        let core = &self.ed.core;
++        let inside = self.focused && !self.ghost && !core.in_block_mode() && core.sel.is_collapsed()
++            && std::iter::successors(Some(core.sel.head.block), |&at| core.parent_of(at).map(|p| p.id)).any(|at| at == id);
++        let selected = !menu_on && (self.selected.contains(&id) || compact && inside);
++        let corner = |d: Div, off: f32| d.absolute().top(px(PAD.1 - 4.)).map(|d| if rtl { d.left(px(PAD.0 - 8. + off)) } else { d.right(px(PAD.0 - 8. + off)) });
++        let url = x_post::address(b).filter(|_| !self.ghost);
++        let x = corner(div(), 0.).id(("post-x", id.0))
++            .size(px(ICON)).rounded(px(6.)).flex().items_center().justify_center().text_size(px(17.)).text_color(Theme::text_caption()).child(x_post::ICON)
++            .when_some(url, |d, url| {
++                d.cursor_pointer().hover(|s| s.bg(Theme::fill_hover()).text_color(Theme::text())).tip_above(tr("在 X 上查看", "View on X"), None)
++                    .on_mouse_down(MouseButton::Left, |_, window, cx| { cx.stop_propagation(); window.prevent_default(); })
++                    .on_click(move |_, _, cx| super::web_video::open_page(&url, cx))
++            });
++        div().relative().px(px(PAD.0)).py(px(PAD.1)).rounded(px(RADIUS))
++            // (the page's tint of a selected block shows through)
++            .when(!menu_on && !self.selected.contains(&id), |d| d.bg(color::background()).shadow(shadow::frame()))
++            .map(|d| if compact { d.child(self.post_brief(b, rtl, cx)) } else { d.child(self.blocks(&b.children, Env { in_callout: true, post: true, width: env.width - 2. * PAD.0, ..env }, cx)) })
++            .when(selected, |d| d.child(div().absolute().inset_0().rounded(px(RADIUS)).border_1().border_color(Theme::primary_500())))
++            .when(menu_on, |d| d.child(outer_ring(Theme::code_hover_ring()).rounded(px(RADIUS + 2.))))
++            .child(x)
++            .when(inside && !self.ed.read_only && !self.ed.dragging, |d| d.child(corner(div(), ICON + 4.).child(self.post_switch(id, compact, cx))))
++            .into_any_element()
++    }
++
++    /// 全部显示 · 精简显示, this one pressed.
++    fn post_switch(&self, id: BlockId, compact: bool, cx: &mut Context<Editor>) -> impl IntoElement {
++        let tool = |key: &'static str, glyph: &'static str, tip: &'static str, on: bool| Button::ghost((key, id.0)).sized(ButtonSize::Xs).editor_icon(glyph).selected(compact == on).tip_above(tip, None)
++            .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
++                cx.stop_propagation();
++                window.prevent_default();
++                e.show_post(id, on, window, cx);
++            }));
++        Popover::new(("post-switch", id.0)).still().p(px(1.)).flex().items_center().rounded(px(7.)).shadow(shadow::frame()).cursor(CursorStyle::Arrow)
++            .on_mouse_down(MouseButton::Left, |_, window, cx| { cx.stop_propagation(); window.prevent_default(); })
++            .child(tool("post-whole", "view-preview", tr("全部显示", "Show all"), false))
++            .child(tool("post-brief", "view-card", tr("精简显示", "Compact"), true))
++    }
++
++    fn post_brief(&self, b: &Block, rtl: bool, cx: &mut Context<Editor>) -> impl IntoElement {
++        let (id, brief) = (b.id, x_post::brief(b));
++        let cover = brief.first.as_ref().map(|f| {
++            let (path, film) = match &f.kind {
++                BlockKind::Image { src, .. } => (self.ed.img.local(src), false),
++                BlockKind::File(f) => (self.ed.file.film_still(f), true),
++                _ => (None, false),
++            };
++            div().relative().flex_none().size(px(COVER)).rounded(px(8.)).overflow_hidden().bg(Theme::bg_overlay())
++                .children(path.map(|p| picture(&p, 2. * COVER).absolute().inset_0().size_full().rounded(px(8.)).object_fit(ObjectFit::Cover)))
++                .when(film, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center()
++                    .child(div().size(px(24.)).rounded_full().bg(black().opacity(0.5)).flex().items_center().justify_center().child(icon("play-filled", 12., white())))))
++                .when(brief.files > 1, |d| d.child(div().absolute().right(px(4.)).bottom(px(4.)).px(px(5.)).rounded(px(4.)).bg(black().opacity(0.55)).text_color(white()).text_size(px(11.)).line_height(px(16.)).child(brief.files.to_string())))
++        });
++        div().id(("post-brief-card", id.0)).flex().when(rtl, |d| d.flex_row_reverse()).items_center().gap(px(12.)).min_h(px(40.)).cursor(CursorStyle::Arrow).text_size(px(14.)).line_height(px(20.))
++            .children(cover)
++            .child(div().flex_1().min_w_0()
++                .child(div().flex().when(rtl, |d| d.flex_row_reverse().pl(px(CORNER))).when(!rtl, |d| d.pr(px(CORNER))).gap(px(6.))
++                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(brief.name))
++                    .child(div().flex_shrink_0().max_w(relative(0.75)).truncate().text_color(Theme::text_caption()).child(brief.by)))
++                .when(!brief.words.is_empty(), |d| d.child(div().text_color(Theme::text()).line_clamp(2).text_ellipsis().child(brief.words))))
++            // (the first press puts the caret on the card, as on a picture)
++            .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
++                if ev.click_count != 2 || e.read_only { return }
++                cx.stop_propagation();
++                window.prevent_default();
++                e.show_post(id, false, window, cx);
++            }))
++    }
++}
++
++impl Editor {
++    fn show_post(&mut self, id: BlockId, compact: bool, window: &mut Window, cx: &mut Context<Self>) {
++        if self.core.set_post_compact(id, compact) { self.changed_preserving_viewport(window, cx) }
++    }
++}
 diff --git a/src/editor/render.rs b/src/editor/render.rs
-index 087916626568232459060d7880d1349fc4059ab1..e740d49d0e4ff49d69a85e8a7625ccc6c482b30d 100644
+index 087916626568232459060d7880d1349fc4059ab1..488cfc9c97d4a556515a6ccb040fb4bee62829c2 100644
 --- a/src/editor/render.rs
 +++ b/src/editor/render.rs
-@@ -2541,6 +2541,8 @@ impl Editor {
+@@ -256,7 +256,7 @@ pub(crate) struct ZoomAnim {
+ 
+ /// `box-shadow: 0 0 0 1px` around a radius-8 bordered box. (A GPUI shadow
+ /// fills its whole rect, which shows through a box without a fill.)
+-fn outer_ring(color: Hsla) -> Div {
++pub(super) fn outer_ring(color: Hsla) -> Div {
+     div().absolute().top(px(-2.)).left(px(-2.)).right(px(-2.)).bottom(px(-2.)).rounded(px(9.)).border_1().border_color(color)
+ }
+ 
+@@ -346,6 +346,9 @@ pub(super) struct Env {
+     /// In a table column whose 自动换行 is off (and not being typed in): each line kept to one row,
+     /// cut with an ellipsis.
+     pub nowrap: bool,
++    /// Straight inside a post from X, or the one it quotes (post_card.rs); `head`: who wrote it and when.
++    pub post: bool,
++    pub head: bool,
+ }
+ 
+ const TEXT_PLACEHOLDER: &str = "输入“/”快速插入内容";
+@@ -570,6 +573,7 @@ impl R<'_> {
+             if f != theme::body_font() { spec.font = Some(f); }
+         }
+         spec.dim_marks = env.quote;
++        spec.quiet_links = env.head;
+         if env.quote {
+             if let Some(c) = st.color("quote.color") { spec.color = c; }
+             spec.italic = st.flag("quote.italic");
+@@ -601,7 +605,8 @@ impl R<'_> {
+             let el = div()
+                 .mt(px(gap))
+                 .when_some(self.ed.mark_fill(list[i].id), |d, fill| d.rounded(px(3.)).bg(fill))
+-                .child(self.block(&list[i], list, i, Env { root: false, ..env }, cx));
++                .when(env.post && !env.quote && i == 0, |d| if block_rtl(&list[i]) { d.pl(px(super::post_card::CORNER)) } else { d.pr(px(super::post_card::CORNER)) })
++                .child(self.block(&list[i], list, i, Env { root: false, head: env.post && i == 0, post: env.post && list[i].kind == BlockKind::Quote, ..env }, cx));
+             col = col.child(Shift::wrap(el, flow.and_then(|f| self.ed.drawn_shift(f, i, list[i].id))));
+         }
+         if slot.is_some() {
+@@ -633,6 +638,7 @@ impl R<'_> {
+                     .child(self.blocks(&b.children, Env { quote: true, width: env.width - indent, ..env }, cx))
+                     .into_any_element()
+             }
++            BlockKind::Callout { .. } if fdl_core::x_post::is_card(b) => self.post_card(b, env, cx),
+             BlockKind::Callout { emoji, bg, border, text_color, .. } => {
+                 let bgc = bg.as_ref().and_then(|c| theme::callout_bg(&c.0)).unwrap_or(theme::c(craft::O50));
+                 let bc = border.as_ref().and_then(|c| theme::callout_border(&c.0)).unwrap_or(theme::c(craft::O200));
+@@ -722,7 +728,7 @@ impl R<'_> {
+         };
+         let atomic_sel = !self.ghost
+             && !b.kind.has_text()
+-            && !b.kind.is_container()
++            && (!b.kind.is_container() || fdl_core::x_post::is_compact(b))
+             && !self.ed.core.in_block_mode()
+             && !self.ed.core.sel.is_collapsed()
+             && self.ed.core.atomic_selected_by(b.id, || self.units());
+@@ -1033,6 +1039,7 @@ impl R<'_> {
+             letter_spacing: 0.,
+             first_line_indent: false,
+             dim_marks: false,
++            quiet_links: false,
+             link_underline: false,
+             doc_font: true,
+             font: None,
+@@ -1438,7 +1445,7 @@ impl Env {
+     }
+ }
+ 
+-pub(super) const TOP: Env = Env { depth: 0, cell: false, header_cell: false, explicit_left: false, color: None, in_callout: false, root: true, column: false, row: false, quote: false, width: 0., nowrap: false };
++pub(super) const TOP: Env = Env { depth: 0, cell: false, header_cell: false, explicit_left: false, color: None, in_callout: false, root: true, column: false, row: false, quote: false, width: 0., nowrap: false, post: false, head: false };
+ 
+ impl Editor {
+     /// Rebuilds the list items from the document and tells the list which of
+@@ -2541,6 +2548,8 @@ impl Editor {
          if self.html_focus.as_ref().is_some_and(|f| !f.is_focused(window)) { self.html_focus = None; }
          if let Some(page) = self.html_page(window, cx) { return page }
          self.keep_videos(window, cx);
@@ -714,6 +1147,61 @@ index 087916626568232459060d7880d1349fc4059ab1..e740d49d0e4ff49d69a85e8a7625ccc6
          #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
          if let Some(page) = self.pdf_page(window, cx) { return page }
          #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+@@ -2661,6 +2670,7 @@ fn spec_for_feishu(&self, b: &Block, env: Env) -> TextSpec {
+             if f != theme::body_font() { spec.font = Some(f); }
+         }
+         spec.dim_marks = env.quote;
++        spec.quiet_links = env.head;
+         if env.quote {
+             spec.italic = st.flag("quote.italic");
+         }
+@@ -2705,6 +2715,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
+                     .child(self.blocks(&b.children, Env { color: st.color("quote.color").or(env.color), quote: true, width: env.width - indent, ..env }, cx))
+                     .into_any_element()
+             }
++            BlockKind::Callout { .. } if fdl_core::x_post::is_card(b) => self.post_card(b, env, cx),
+             BlockKind::Callout { emoji, bg, border, text_color, .. } => {
+                 // No colour of its own: the base's light orange, or the theme's.
+                 let bgc = bg.as_ref().and_then(|c| theme::callout_bg(&c.0)).or_else(|| theme::callout_bg("light-orange")).unwrap_or(theme::c(0xfff5eb));
+@@ -2791,7 +2802,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
+         };
+         let atomic_sel = !self.ghost
+             && !b.kind.has_text()
+-            && !b.kind.is_container()
++            && (!b.kind.is_container() || fdl_core::x_post::is_compact(b))
+             && !self.ed.core.in_block_mode()
+             && !self.ed.core.sel.is_collapsed()
+             && self.ed.core.atomic_selected_by(b.id, || self.units());
+@@ -3016,6 +3027,7 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
+             letter_spacing: 0.,
+             first_line_indent: false,
+             dim_marks: false,
++            quiet_links: false,
+             link_underline: false,
+             doc_font: true,
+             font: None,
+@@ -3131,7 +3143,7 @@ fn children_of_feishu(&self, b: &Block, env: Env, cx: &mut Context<Editor>) -> D
+ 
+ /// Whether a block's decorations (quote bar, callout icon, heading number,
+ /// fold chevron, child indentation) belong on the right edge.
+-fn block_rtl(b: &Block) -> bool {
++pub(super) fn block_rtl(b: &Block) -> bool {
+     match &b.kind {
+         BlockKind::Quote | BlockKind::Callout { .. } => b.children.first().is_some_and(block_rtl),
+         _ => b.align == Align::Left && crate::bidi::rtl_line(b.text.text.split('\n').next().unwrap_or("")),
+diff --git a/src/editor/table.rs b/src/editor/table.rs
+index d632efae6b39507fe49e0908362f5b102b2e0126..a8b6672829b4af50cfc56d7a40308e97c30969f1 100644
+--- a/src/editor/table.rs
++++ b/src/editor/table.rs
+@@ -769,7 +769,7 @@ impl R<'_> {
+     pub(super) fn table(&self, b: &Block, t: &Table, root: bool, avail: f32, cx: &mut Context<Editor>) -> AnyElement {
+         let ed = self.ed;
+         let id = b.id;
+-        let env = Env { depth: 0, cell: true, header_cell: false, explicit_left: false, color: None, in_callout: false, root: false, column: false, row: false, quote: false, width: 0., nowrap: false };
++        let env = Env { depth: 0, cell: true, header_cell: false, explicit_left: false, color: None, in_callout: false, root: false, column: false, row: false, quote: false, width: 0., nowrap: false, post: false, head: false };
+         let widths = ed.table_widths(id, t, avail);
+         let n = widths.len();
+         let nrows = t.rows.len();
 diff --git a/src/editor/view.rs b/src/editor/view.rs
 index 79c68708cf01be8b9b336210dc3b90d4e93ab906..83bfd5e4f75996049bd4636f09f9b3f29512e379 100644
 --- a/src/editor/view.rs
@@ -744,6 +1232,19 @@ index 79c68708cf01be8b9b336210dc3b90d4e93ab906..83bfd5e4f75996049bd4636f09f9b3f2
              SlashKind::Countdown => {
                  let nid = self.core.insert_block(Block::new(BlockKind::Countdown(Default::default()), RichText::default()));
                  let p = self.core.ensure_paragraph_after(nid);
+diff --git a/src/editor/web_video.rs b/src/editor/web_video.rs
+index e03d7b11c9601b44b0035d7b8a5f237633189f00..ed081811ee1596fe9d2989c7427109e11e1312a5 100644
+--- a/src/editor/web_video.rs
++++ b/src/editor/web_video.rs
+@@ -27,7 +27,7 @@ pub struct VideoUi {
+     players: std::rc::Weak<native::Players>,
+ }
+ 
+-fn open_page(url: &str, cx: &mut App) {
++pub(super) fn open_page(url: &str, cx: &mut App) {
+     if crate::devtools::scripted() { eprintln!("devtools: open {url}") } else { crate::urls::open(cx, url); }
+ }
+ 
 diff --git a/src/editor/x_post/client.rs b/src/editor/x_post/client.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..93df1b8d0392c627d55352b8e9ff33302f290d23
@@ -1041,7 +1542,7 @@ index 0000000000000000000000000000000000000000..93df1b8d0392c627d55352b8e9ff3330
 +}
 diff --git a/src/editor/x_post/mod.rs b/src/editor/x_post/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..222fe6a235286b2b8bb49eb03963a6cf7a7a4389
+index 0000000000000000000000000000000000000000..06a43c8517bcdb0f19468685e651e87f507dc101
 --- /dev/null
 +++ b/src/editor/x_post/mod.rs
 @@ -0,0 +1,161 @@
@@ -1116,7 +1617,7 @@ index 0000000000000000000000000000000000000000..222fe6a235286b2b8bb49eb03963a6cf
 +
 +    fn put_post(&mut self, block: BlockId, url: &str, saved: Saved, window: &mut Window, cx: &mut Context<Self>) {
 +        if !self.core.has_link(block, url) { return }
-+        let says = x_post::Says { view: tr("在 X 上查看", "View on X"), votes: tr("{n} 票", "{n} votes"), gone: tr("引用的帖子已删除或不公开", "The quoted post was deleted or isn’t public") };
++        let says = x_post::Says { votes: tr("{n} 票", "{n} votes"), gone: tr("引用的帖子已删除或不公开", "The quoted post was deleted or isn’t public") };
 +        let card = x_post::card(saved.post, !self.core.in_columns(block) && self.core.cell_of(block).is_none(), self.markdown, &says);
 +        if self.core.link_to_post(block, url, card).is_none() { return }
 +        saved.files.keep();
@@ -1206,6 +1707,49 @@ index 0000000000000000000000000000000000000000..222fe6a235286b2b8bb49eb03963a6cf
 +        WAITING.with_borrow_mut(|w| { assert!(w.iter().all(|p| p.doc == "other")); w.clear() });
 +    }
 +}
+diff --git a/src/folder_page.rs b/src/folder_page.rs
+index ecf7ac34105917ae5bb2cad4b91a2c696c0ff869..0cc0db5debc60873bda1d0513b7ed47fce5b1157 100644
+--- a/src/folder_page.rs
++++ b/src/folder_page.rs
+@@ -376,8 +376,10 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, ink: Option<Hsla>, quot
+             // the editor's fill and rim when the callout names none (render.rs)
+             let fill = bg.as_ref().and_then(|c| theme::callout_bg(&c.0)).unwrap_or(theme::c(craft::O50));
+             let rim = border.as_ref().and_then(|c| theme::callout_border(&c.0)).unwrap_or(theme::c(craft::O200));
++            let post = fdl_core::x_post::is_card(b);
++            let (fill, rim) = if post { (Theme::bg_body(), Theme::line_border()) } else { (fill, rim) };
+             return node.relative().p(px(bs::INSET * s)).rounded(px(bs::CALLOUT_RADIUS * s)).border(px(s)).border_color(rim).bg(fill)
+-                .child(div().flex().gap(px(bs::ICON_GAP * s)).child(div().size(px(bs::ICON * s)).mt(px((first_line - bs::ICON) / 2. * s)).text_size(px(20. * s)).line_height(px(22. * s)).flex_none().child(emoji.clone())).child(body)).into_any_element();
++                .child(div().flex().when(post, |d| d.flex_row_reverse()).gap(px(bs::ICON_GAP * s)).child(div().size(px(bs::ICON * s)).mt(px((first_line - bs::ICON) / 2. * s)).text_size(px(20. * s)).line_height(px(22. * s)).flex_none().child(emoji.clone())).child(body)).into_any_element();
+         }
+         BlockKind::Code { lang, caption, wrap, .. } => {
+             // As in the editor: no header, a name's line only where it has one.
+diff --git a/src/html.rs b/src/html.rs
+index 63e2a01f4014d2a4c0bf517a48523e7183e8ec0e..d4c26a1bf93fa1982cd9ad763b25cc8b72be4e0e 100644
+--- a/src/html.rs
++++ b/src/html.rs
+@@ -52,6 +52,7 @@ h1.title { font-size: $title.size:21px$; line-height: $title.line:27px$; font-we
+ .callout { display: flex; border: $callout.border:1px$ solid; border-radius: $callout.radius:4px$; padding: $callout.pad-y:12px$ $callout.pad-x:14px$; margin: 16px 0; }
+ .callout .em { flex: none; width: 22px; margin-inline-end: 10px; font-size: 18px; }
+ .callout .cb { flex: 1; min-width: 0; }
++.callout.post { border: 1px solid rgba(128,128,128,0.28); border-radius: 12px; padding: 12px 16px; } .callout.post .cb > :first-child a { color: inherit; } .callout.post .em { margin-inline: 10px 0; text-align: end; color: inherit; opacity: 0.5; text-decoration: none; }
+ .callout .cb > :first-child { margin-top: 0; } .callout .cb > :last-child { margin-bottom: 0; }
+ pre { margin: 16px 0; padding: 12px 16px; background: $pre.bg|transparent:#fbfbfb$; border: 1px solid $pre.border|transparent:#eaebeb$; border-radius: $pre.radius:6px$; font: $pre.size:13px$/$pre.line:20px$ $pre.font:ui-monospace, "SF Mono", Menlo, monospace$; color: $pre.color|inherit:#4c4d50$; white-space: pre-wrap; word-break: break-all; }
+ .cap { margin-top: -8px; margin-bottom: $p.gap:13px$; font-size: 13px; line-height: 20px; font-weight: 300; color: #7e8287; text-align: center; }
+@@ -420,6 +421,14 @@ impl Writer<'_> {
+                 self.blocks(&b.children, depth, out);
+                 out.push_str("</div>");
+             }
++            BlockKind::Callout { .. } if fdl_core::x_post::is_card(b) => {
++                let _ = write!(out, "<div class=\"callout post\" dir=\"{}\"><div class=\"cb\">", if container_rtl(&b.children) { "rtl" } else { "auto" });
++                self.blocks(&b.children, depth, out);
++                out.push_str("</div>");
++                let icon = esc(fdl_core::x_post::ICON);
++                let _ = match fdl_core::x_post::address(b) { Some(u) => write!(out, "<a class=\"em\" href=\"{}\">{icon}</a>", esc(&u)), None => write!(out, "<span class=\"em\">{icon}</span>") };
++                out.push_str("</div>");
++            }
+             BlockKind::Callout { emoji, bg, border, text_color, .. } => {
+                 // no colour of its own: what the editor draws, the feishu base's light orange or craft's
+                 let st = self.opts.style;
 diff --git a/src/l10n/en.rs b/src/l10n/en.rs
 index 3567c33e02c3602927f072e79a4dd50e2951cfc7..0411c085eae0b7eba637483880518f79038541e2 100644
 --- a/src/l10n/en.rs
@@ -1241,10 +1785,10 @@ index bc189f3e93c310f1047e9ecbdba4ee7a70318752..891d3f98a2dffb1854c9692156d82c0c
  pub fn of(i: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
 diff --git a/src/l10n/strings/x_post.rs b/src/l10n/strings/x_post.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..554e5307ee73d6a52b2ca1560df828dc00dc0cd5
+index 0000000000000000000000000000000000000000..f0b5e5562fa7cb2a46723cd7740add2fdbf76d32
 --- /dev/null
 +++ b/src/l10n/strings/x_post.rs
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +//! X 帖子: the Chinese key, then 繁體中文, 日本語, 한국어, Français, Español, العربية, Türkçe, Tiếng Việt.
 +pub(super) const STRINGS: &[super::Row] = &[
 +    ("X 帖子", ["X 貼文", "X のポスト", "X 게시물", "Post X", "Publicación de X", "منشور X", "X gönderisi", "Bài đăng X"]),
@@ -1260,5 +1804,36 @@ index 0000000000000000000000000000000000000000..554e5307ee73d6a52b2ca1560df828dc
 +    ("帖子里的图片或视频下载失败，请重试", ["貼文裡的圖片或影片下載失敗，請重試", "ポストの画像または動画をダウンロードできませんでした。もう一度お試しください", "게시물의 사진이나 동영상을 내려받지 못했습니다. 다시 시도하세요", "Une image ou une vidéo du post n’a pas pu être téléchargée. Réessayez.", "No se pudo descargar una imagen o un vídeo de la publicación. Inténtalo de nuevo.", "تعذّر تنزيل صورة أو فيديو من المنشور. حاول مجددًا.", "Gönderideki bir resim veya video indirilemedi. Tekrar deneyin.", "Không tải được ảnh hoặc video trong bài đăng. Hãy thử lại."]),
 +    ("写入文件失败", ["寫入檔案失敗", "ファイルを書き込めませんでした", "파일을 쓰지 못했습니다", "Impossible d’écrire les fichiers", "No se pudieron escribir los archivos", "تعذّرت كتابة الملفات", "Dosyalar yazılamadı", "Không ghi được tệp"]),
 +    ("在 X 上查看", ["在 X 上查看", "X で見る", "X에서 보기", "Voir sur X", "Ver en X", "عرض على X", "X’te görüntüle", "Xem trên X"]),
++    ("精简显示", ["精簡顯示", "コンパクト表示", "간단히 보기", "Affichage compact", "Vista compacta", "عرض مختصر", "Kompakt görünüm", "Hiển thị gọn"]),
 +    ("{n} 票", ["{n} 票", "{n} 票", "{n}표", "{n} votes", "{n} votos", "{n} صوت", "{n} oy", "{n} phiếu"]),
 +];
+diff --git a/src/rich_text/text.rs b/src/rich_text/text.rs
+index 3a9bf24f25cd7c86b1477f2b843cacfb33faf7ae..1ad6787a5246589a29fea5bdaacf4004a255fd11 100644
+--- a/src/rich_text/text.rs
++++ b/src/rich_text/text.rs
+@@ -304,6 +304,8 @@ pub struct TextSpec {
+     /// Text colours and highlights at .7 opacity (inside a quote:
+     /// `.docx-quote_container-block .textHighlight { opacity: .7 }`).
+     pub dim_marks: bool,
++    /// Links keep their words' colour (the date of a post from X).
++    pub quiet_links: bool,
+     /// Links are underlined while the caret is in their block.
+     pub link_underline: bool,
+     /// Document text: drawn in the theme's body font (fields keep the UI font).
+@@ -354,6 +356,7 @@ impl TextSpec {
+             letter_spacing: 0.,
+             first_line_indent: false,
+             dim_marks: false,
++            quiet_links: false,
+             link_underline: false,
+             doc_font: true,
+             font: None,
+@@ -791,7 +794,7 @@ fn bold_weight() -> FontWeight {
+ }
+ 
+ fn span_color(spec: &TextSpec, m: &Marks) -> Hsla {
+-    if m.link.is_some() {
++    if m.link.is_some() && !spec.quiet_links {
+         return Theme::link();
+     }
+     let st = theme::style();

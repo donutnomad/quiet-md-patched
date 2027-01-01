@@ -1,0 +1,325 @@
+diff --git a/src/editor/image.rs b/src/editor/image.rs
+index b25788fb4fb58105c5b02af587e7070d14f97441..18f298850e11d78131394e479e5c84ae809b3a83 100644
+--- a/src/editor/image.rs
++++ b/src/editor/image.rs
+@@ -823,6 +823,51 @@ impl Editor {
+         Some((geometry(*width, *height, *crop, *share, self.core.in_picture_row(id), natural, container), container))
+     }
+ 
++    /// The pictures from the page's top edge down, then those above it, nearest first: a screen or two each way.
++    fn near_pictures(&self) -> Vec<BlockId> {
++        fn find(b: &Block, out: &mut Vec<BlockId>) {
++            if matches!(b.kind, BlockKind::Image { .. }) { out.push(b.id); }
++            if let BlockKind::Table(t) = &b.kind { for cell in t.rows.iter().flatten() { cell.blocks.iter().for_each(|b| find(b, out)); } }
++            if fdl_core::x_post::is_compact(b) { return }
++            // (a flattened row's children are rows of their own)
++            if !super::render::flattens(b) { b.children.iter().for_each(|b| find(b, out)); }
++        }
++        let in_row = |ix: usize, out: &mut Vec<BlockId>| {
++            let Some(super::render::Item::Block { path, .. }) = self.items.get(ix) else { return };
++            let (mut list, mut b) = (self.core.doc.blocks.as_slice(), None);
++            for &i in path { b = list.get(i); list = b.map_or(&[][..], |b| b.children.as_slice()); }
++            if let Some(b) = b { find(b, out); }
++        };
++        let top = self.list.logical_scroll_top().item_ix;
++        let (mut below, mut above) = (vec![], vec![]);
++        for ix in top..self.items.len().min(top + 120) { in_row(ix, &mut below); if below.len() >= 8 { break } }
++        for ix in (top.saturating_sub(60)..top.min(self.items.len())).rev() {
++            let n = above.len();
++            in_row(ix, &mut above);
++            above[n..].reverse();
++            if above.len() >= 4 { break }
++        }
++        below.truncate(8);
++        above.truncate(4);
++        below.extend(above);
++        below
++    }
++
++    /// Decodes the pictures about to scroll into view (each frame): one that waits until it is on screen comes in
++    /// after the words around it.
++    pub(super) fn pictures_ahead(&self, window: &mut Window, cx: &mut App) {
++        // (bytes: a few big ones, or moving ones, which keep every frame, are enough)
++        let mut room = 160e6_f32;
++        for id in self.near_pictures() {
++            let Some(BlockKind::Image { src, .. }) = self.core.kind_of(id) else { continue };
++            let (Some(p), Some((g, _))) = (self.img.local(src), self.image_geo(id)) else { continue };
++            let (w, h) = if g.crop == FULL { (g.w, g.h) } else { (g.fw, g.fh) };
++            room -= if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) { 60e6 } else { w * h * 4. * window.scale_factor().powi(2) };
++            if room < 0. { return }
++            crate::pictures::picture_ahead(&p, w.max(h), window, cx);
++        }
++    }
++
+     /// Row keys that change with the image UI: the empty description shown
+     /// while its image is active, and the uncropped image while cropping.
+     pub(super) fn image_nonces(&self, focused: bool) -> Vec<(BlockId, u64)> {
+@@ -2763,6 +2808,25 @@ mod tests {
+     use crate::model::{Block, BlockKind, RichText};
+     use gpui::ImageFormat;
+ 
++    /// What is about to scroll in either way, the nearest first, pictures inside columns with them.
++    #[gpui::test]
++    fn pictures_near_the_page_come_first(cx: &mut gpui::TestAppContext) {
++        let row = |i: usize| if i == 20 { "<grid><column width-ratio=\"0.5\"><img src=\"20a.png\"/></column><column width-ratio=\"0.5\"><img src=\"20b.png\"/></column></grid>".to_string() } else { format!("<img src=\"{i}.png\"/>") };
++        let doc = crate::docxml::parse(&format!("<title>T</title>{}", (0..40).map(row).collect::<String>())).unwrap();
++        let (e, cx) = cx.add_window_view(|window, cx| crate::editor::view::Editor::new(doc, 0, None, window, cx));
++        cx.run_until_parked();
++        e.update(cx, |e, _| {
++            let near = |e: &crate::editor::view::Editor| e.near_pictures().into_iter().map(|id| match e.core.kind_of(id) { Some(BlockKind::Image { src, .. }) => src.trim_end_matches(".png").to_string(), _ => String::new() }).collect::<Vec<_>>().join(" ");
++            // (the title is the first row)
++            e.list.scroll_to(gpui::ListOffset { item_ix: 19, offset_in_item: gpui::px(0.) });
++            assert_eq!(near(e), "18 19 20a 20b 21 22 23 24 17 16 15 14");
++            e.list.scroll_to(gpui::ListOffset { item_ix: 23, offset_in_item: gpui::px(0.) });
++            assert_eq!(near(e), "22 23 24 25 26 27 28 29 21 20b 20a 19");
++            e.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: gpui::px(0.) });
++            assert_eq!(near(e), "0 1 2 3 4 5 6 7");
++        });
++    }
++
+     /// A photo's own small copy is found in its Exif data, turned with it, and let alone when it is another shape.
+     #[test]
+     fn a_photo_shows_its_own_small_copy_first() {
+diff --git a/src/editor/render.rs b/src/editor/render.rs
+index 488cfc9c97d4a556515a6ccb040fb4bee62829c2..ebf5c953bd1f50778b1babb723d3ad7ab072554e 100644
+--- a/src/editor/render.rs
++++ b/src/editor/render.rs
+@@ -2175,6 +2175,7 @@ impl Editor {
+         self.touch_frame(focused, window, cx);
+         self.below_h = self.below_height();
+         self.sync_items(focused, super::cover::cover_height(window));
++        self.pictures_ahead(window, cx);
+         self.sync_lit(window);
+         let generation = self.core.generation;
+         // Typing keeps the units (the blocks are the same), and the formula numbers unless a formula's block was typed in.
+diff --git a/src/pictures.rs b/src/pictures.rs
+index 2969fb2bd070aa27d95235bb9c4fc0c80fe70df8..2aacd1d032b2e6e8495af6d8127373ccd8781504 100644
+--- a/src/pictures.rs
++++ b/src/pictures.rs
+@@ -20,12 +20,12 @@ pub(crate) type Decoded = Result<Arc<RenderImage>, ImageCacheError>;
+ /// One decode of `path` (a file may be decoded at several sizes). `ready`:
+ /// when the pixels arrived; `whole`: shown in a window that doesn't report
+ /// its frames, so its pixels are kept.
+-pub(crate) struct Slot { path: Option<Arc<Path>>, image: Option<Decoded>, used: Instant, windows: HashMap<WindowId, Instant>, generation: Arc<()>, waiters: Vec<EntityId>, ready: Option<Instant>, whole: bool, wanted: Arc<AtomicU64> }
++pub(crate) struct Slot { path: Option<Arc<Path>>, image: Option<Decoded>, used: Instant, windows: HashMap<WindowId, Instant>, generation: Arc<()>, waiters: Vec<EntityId>, ready: Option<Instant>, whole: bool, wanted: Arc<AtomicU64>, /** When a window about to show it last asked for it (`picture_ahead`). */ ahead: Option<(WindowId, Instant)> }
+ 
+ /// Decoded document pictures (editor and folder page cards). gpui's global asset
+ /// cache keeps every image it has decoded until the app quits; this one lets go
+-/// of pictures unused for 30 seconds, or sooner when the offscreen cache
+-/// exceeds 64 MiB, freeing their pixels and atlas textures. Pictures are
++/// of pictures unused for five minutes (`UNUSED`), or sooner when the offscreen cache
++/// exceeds 256 MiB (`UNSEEN`), freeing their pixels and atlas textures. Pictures are
+ /// decoded at the size they are shown (`picture`), not at the file's, and
+ /// once on screen keep only their atlas texture (`RenderImage::hollow`).
+ /// The decodes, sweeps left to release freed memory, and whether the sweep runs: every 2 s while
+@@ -136,7 +136,12 @@ pub(crate) async fn run_next() {
+ /// A decode finished since the last sweep (its buffers are freed by now).
+ pub(crate) static DECODED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
+-pub(crate) const UNUSED: Duration = Duration::from_secs(30);
++/// A phone or a browser tab has less to spare.
++const SMALL: bool = cfg!(any(mobile, target_family = "wasm"));
++pub(crate) const UNUSED: Duration = Duration::from_secs(if SMALL { 30 } else { 300 });
++/// What the pictures out of view may hold: some forty the width of a page. (A window's atlas has the same limit,
++/// gpui's `MAX_INACTIVE_IMAGE_ATLAS_BYTES`.)
++pub(crate) const UNSEEN: usize = if SMALL { 64 } else { 256 } * 1024 * 1024;
+ 
+ pub fn init_pictures(cx: &mut App) {
+     let e = cx.new(|_| DocImages(Rc::default(), 0, false));
+@@ -204,6 +209,37 @@ pub fn picture_eager(path: &Path, long: f32) -> Img {
+     match PICTURES.with(|p| p.get().cloned()) { Some(e) => im.image_cache(&e), None => im }
+ }
+ 
++/// Decodes what `picture(path, long)` is about to show, asked for each frame until it does: behind the pictures
++/// on screen, and dropped again if the page moves on first.
++pub fn picture_ahead(path: &Path, long: f32, window: &mut Window, cx: &mut App) {
++    let Some(e) = PICTURES.with(|p| p.get().cloned()) else { return };
++    let (id, now) = (window.window_handle().window_id(), Instant::now());
++    let map = e.read(cx).0.clone();
++    // Drawn before, and out of this window's atlas since: nothing is left of it to draw.
++    let gone: Vec<Resource> = map.borrow().iter().filter(|(_, s)| s.path.as_deref() == Some(path) && matches!(&s.image, Some(Ok(im)) if im.is_hollow() && !window.has_image(im.id))).map(|(r, _)| r.clone()).collect();
++    for r in gone {
++        if let Some(Slot { image: Some(Ok(im)), .. }) = map.borrow_mut().remove(&r) { cx.defer(move |cx| cx.drop_image(im, None)); }
++    }
++    // Any size of it stands in at once (`stand_in`).
++    let mut there = false;
++    for s in map.borrow_mut().values_mut().filter(|s| s.path.as_deref() == Some(path) && matches!(s.image, Some(Ok(_)))) {
++        s.ahead = Some((id, now));
++        there = true;
++    }
++    if there { return }
++    let cap = cap(long * window.scale_factor());
++    let uri = SharedUri::from(format!("docpic:{cap}:{}", path.display()));
++    KEYS.with(|k| { k.borrow_mut().entry(uri.clone()).or_insert_with(|| (Arc::from(path), cap)); });
++    let r = Resource::Uri(uri);
++    let drawn = map.borrow().get(&r).and_then(|s| s.windows.get(&id).copied());
++    e.update(cx, |c, cx| { c.load(&r, window, cx); });
++    if let Some(s) = map.borrow_mut().get_mut(&r) {
++        s.ahead = Some((id, now));
++        // Not drawn by being asked for: a picture counted as drawn gives up its pixels.
++        match drawn { Some(t) => { s.windows.insert(id, t); } None => { s.windows.remove(&id); } }
++    }
++}
++
+ /// A board's image file (`board::render`), painted by hand: the pixels
+ /// straight from the picture cache, decoded for a long edge of `long`
+ /// logical pixels; None until they arrive (the view being painted is
+@@ -548,21 +584,24 @@ impl DocImages {
+                     }
+                     continue
+                 }
++                // About to be shown: kept, its pixels too, which no atlas has yet.
++                let ahead = s.ahead.is_some_and(|(id, at)| f.get(&id).is_some_and(|t| at >= *t));
+                 // What it holds in the atlas, by its size: a hollowed picture has no pixels left
+                 // here, and counted as nothing it never pushed the cache past its cap (a 瀑布流
+                 // scrolled through 3,000 pictures kept 2 GB of textures).
+                 let size = match &s.image {
++                    _ if ahead => 0,
+                     Some(Ok(im)) => (0..im.frame_count().max(1)).map(|i| { let z = im.size(i); z.width.0.max(0) as usize * z.height.0.max(0) as usize * 4 }).sum(),
+                     _ => 0,
+                 };
+                 bytes += size;
+-                cold.push((r.clone(), s.used, size, s.path.clone()));
++                cold.push((r.clone(), s.used, size, s.path.clone(), ahead));
+             }
+-            cold.sort_by_key(|(_, used, _, _)| *used);
++            cold.sort_by_key(|(_, used, ..)| *used);
+             let mut out = Vec::new();
+-            for (r, used, size, path) in cold {
++            for (r, used, size, path, ahead) in cold {
+                 let superseded = path.is_some_and(|p| on_screen.contains(&p));
+-                if !superseded && now - used < UNUSED && bytes <= 64 * 1024 * 1024 { continue }
++                if !superseded && (ahead || now - used < UNUSED && bytes <= UNSEEN) { continue }
+                 bytes = bytes.saturating_sub(size);
+                 if let Some(Slot { image: Some(Ok(im)), .. }) = map.remove(&r) { out.push(im); }
+             }
+@@ -649,7 +688,7 @@ impl ImageCache for DocImages {
+             let generation = Arc::new(());
+             let wanted = Arc::new(AtomicU64::new(if untracked { u64::MAX } else { ms() }));
+             self.keep_sweeping(cx);
+-            self.0.borrow_mut().insert(r.clone(), Slot { path: key.as_ref().map(|k| k.0.clone()), image: None, used: now, windows: HashMap::from([(id, now)]), generation: generation.clone(), waiters: vec![window.current_view()], ready: None, whole: untracked, wanted: wanted.clone() });
++            self.0.borrow_mut().insert(r.clone(), Slot { path: key.as_ref().map(|k| k.0.clone()), image: None, used: now, windows: HashMap::from([(id, now)]), generation: generation.clone(), waiters: vec![window.current_view()], ready: None, whole: untracked, wanted: wanted.clone(), ahead: None });
+             let generation = Arc::downgrade(&generation);
+             // Animated GIFs keep all their frames at full size (gpui's loader); cached GIFs and WebPs in animation.
+             let gif = key.as_ref().is_some_and(|(p, _)| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")));
+@@ -664,26 +703,25 @@ impl ImageCache for DocImages {
+             let (map, r) = (self.0.clone(), r.clone());
+             cx.spawn(async move |cx| {
+                 let d = out.wait().await.clone();
+-                let mut map = map.borrow_mut();
+-                // Still wanted (not removed for a retry meanwhile)?
+-                if let Some(s) = map.get_mut(&r) && generation.ptr_eq(&Arc::downgrade(&s.generation)) {
+-                    match d {
+-                        Some(d) => {
++                let waiters = {
++                    let mut map = map.borrow_mut();
++                    // Still wanted (not removed for a retry meanwhile)?
++                    match (map.get_mut(&r).filter(|s| generation.ptr_eq(&Arc::downgrade(&s.generation))), d) {
++                        (None, _) => vec![],
++                        (Some(s), Some(d)) => {
+                             s.image = Some(d);
+                             s.ready = Some(Instant::now());
+-                            cx.update(|cx| { for view in s.waiters.drain(..) { cx.notify(view); } });
++                            std::mem::take(&mut s.waiters)
+                         }
+                         // Skipped as off screen: asked for again when drawn. A view
+                         // reused from the last frame may still show it (the frame
+                         // that looked newer just didn't paint it), so its views
+                         // draw again and ask once more if it is there.
+-                        None => {
+-                            let waiters = map.remove(&r).map(|s| s.waiters).unwrap_or_default();
+-                            cx.update(|cx| { for view in waiters { cx.notify(view); } });
+-                        }
++                        (Some(_), None) => map.remove(&r).map(|s| s.waiters).unwrap_or_default(),
+                     }
+-                }
+-                drop(map);
++                };
++                // (with the map let go: a view may draw, and ask for pictures, at once)
++                cx.update(|cx| { for view in waiters { cx.notify(view); } });
+                 // Decoding leaves big freed buffers behind (the file, RGB rows).
+                 release_freed();
+             }).detach();
+@@ -822,3 +860,41 @@ pub(crate) fn svg_size(bytes: &[u8]) -> Option<(f32, f32)> {
+     let s = resvg::usvg::Tree::from_data(bytes, &opt).ok()?.size();
+     (s.width() >= 1. && s.height() >= 1.).then(|| (s.width(), s.height()))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    // (`gpui::test` writes `#[test]`, which the glob would make GPUI's own)
++    use core::prelude::v1::test;
++
++    struct Page(std::path::PathBuf, bool);
++    impl Render for Page {
++        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++            frame_drawn(window, cx);
++            if self.1 { picture_ahead(&self.0, 120., window, cx); }
++            div()
++        }
++    }
++
++    /// Asked for before it is drawn: decoded, and its pixels kept until a window has them.
++    #[gpui::test]
++    fn a_picture_asked_for_ahead_keeps_its_pixels(cx: &mut TestAppContext) {
++        let p = std::env::temp_dir().join(format!("quiet-ahead-{}.png", std::process::id()));
++        image::RgbaImage::from_pixel(300, 200, image::Rgba([9, 9, 9, 255])).save(&p).unwrap();
++        cx.update(init_pictures);
++        let (page, cx) = cx.add_window_view(|_, _| Page(p.clone(), true));
++        cx.run_until_parked();
++        assert!(cx.update(|_, cx| picture_ready(&p, 120., cx).is_some()));
++        // asked for again by the next frame, then the page moves on
++        for asks in [true, true, false] {
++            page.update(cx, |p, cx| { p.1 = asks; cx.notify(); });
++            cx.run_until_parked();
++            let pixels = cx.update(|_, cx| PICTURES.with(|e| e.get().cloned()).unwrap().update(cx, |c, cx| {
++                c.sweep(cx);
++                c.0.borrow().values().map(|s| matches!(&s.image, Some(Ok(im)) if !im.is_hollow())).collect::<Vec<_>>()
++            }));
++            assert_eq!(pixels, [true]);
++        }
++        let _ = std::fs::remove_file(&p);
++    }
++}
+diff --git a/vendor/gpui/crates/gpui/src/window.rs b/vendor/gpui/crates/gpui/src/window.rs
+index 3756c373fa3ad2f6e858a9ddd27d7afc90763130..c25111fee5ee8811a7e474c46550516d093a7a43 100644
+--- a/vendor/gpui/crates/gpui/src/window.rs
++++ b/vendor/gpui/crates/gpui/src/window.rs
+@@ -1225,7 +1225,17 @@ impl Frame {
+     }
+ }
+ 
+-const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
++// quiet.md: 256 MiB on a computer, as much as the app keeps of the pictures out of view (src/pictures.rs, `UNSEEN`).
++const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = if cfg!(any(
++    target_os = "ios",
++    target_os = "android",
++    target_family = "wasm"
++)) {
++    64
++} else {
++    256
++} * 1024
++    * 1024;
+ 
+ struct ResidentImageTile {
+     texture_id: AtlasTextureId,
+@@ -6299,6 +6309,17 @@ impl Window {
+         });
+     }
+ 
++    /// quiet.md: whether an image this window painted is still in its atlas. A hollow one that isn't can't be
++    /// drawn again.
++    pub fn has_image(&self, id: ImageId) -> bool {
++        self.image_atlas_cache
++            .resident_tiles
++            .contains_key(&RenderImageParams {
++                image_id: id,
++                frame_index: 0,
++            })
++    }
++
+     /// Removes an image from the sprite atlas.
+     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+         self.image_atlas_cache.request_drop(
