@@ -2,7 +2,7 @@ name: 打包
 
 on:
   schedule:
-    - cron: '23 1 * * *' # 每天 09:23（北京时间）
+    - cron: '23 * * * *' # 每小时一次
   workflow_dispatch:
     inputs:
       tag:
@@ -199,4 +199,4 @@ jobs:
 
           日志：$url
 
-          同一版本不会每天自动重试。更新补丁后会重新打包，也可以在 Actions 里手动运行。"
+          同一版本不会自动重试。更新补丁后会重新打包，也可以在 Actions 里手动运行。"
