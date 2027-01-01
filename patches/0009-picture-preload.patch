@@ -1,5 +1,5 @@
 diff --git a/src/editor/image.rs b/src/editor/image.rs
-index b25788fb4fb58105c5b02af587e7070d14f97441..18f298850e11d78131394e479e5c84ae809b3a83 100644
+index b25788fb4fb58105c5b02af587e7070d14f97441..f515bf4ad80494c6379c044a6c49917aa44881b4 100644
 --- a/src/editor/image.rs
 +++ b/src/editor/image.rs
 @@ -823,6 +823,51 @@ impl Editor {
@@ -11,7 +11,7 @@ index b25788fb4fb58105c5b02af587e7070d14f97441..18f298850e11d78131394e479e5c84ae
 +        fn find(b: &Block, out: &mut Vec<BlockId>) {
 +            if matches!(b.kind, BlockKind::Image { .. }) { out.push(b.id); }
 +            if let BlockKind::Table(t) = &b.kind { for cell in t.rows.iter().flatten() { cell.blocks.iter().for_each(|b| find(b, out)); } }
-+            if fdl_core::x_post::is_compact(b) { return }
++            if b.is_compact_post() { return }
 +            // (a flattened row's children are rows of their own)
 +            if !super::render::flattens(b) { b.children.iter().for_each(|b| find(b, out)); }
 +        }
@@ -81,7 +81,7 @@ index b25788fb4fb58105c5b02af587e7070d14f97441..18f298850e11d78131394e479e5c84ae
      #[test]
      fn a_photo_shows_its_own_small_copy_first() {
 diff --git a/src/editor/render.rs b/src/editor/render.rs
-index 488cfc9c97d4a556515a6ccb040fb4bee62829c2..ebf5c953bd1f50778b1babb723d3ad7ab072554e 100644
+index 0c9377e243450ee6d3e94e490bcb44ae92992df6..fd218383c95ab7b602411a4ca4e29a0c52008675 100644
 --- a/src/editor/render.rs
 +++ b/src/editor/render.rs
 @@ -2175,6 +2175,7 @@ impl Editor {
