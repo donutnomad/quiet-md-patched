@@ -2,7 +2,7 @@ name: 打包
 
 on:
   schedule:
-    - cron: '23 * * * *' # 每小时一次
+    - cron: '41 * * * *' # 每小时一次
   workflow_dispatch:
     inputs:
       tag:
